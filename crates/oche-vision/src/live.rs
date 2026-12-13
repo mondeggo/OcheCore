@@ -19,16 +19,19 @@
 //! 10 analyses per second; they are starting values, not tuned limits.
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
-use oche_domain::board::{BoardDimensions, BoardLine};
+use oche_domain::board::{BoardDimensions, BoardLine, BoardPoint};
 
 use crate::compensate::{CompensateOptions, DartMove, compensate};
 use crate::mask::{
     Axis, GrayImage, RansacOptions, ShaftFit, dilate, flight_and_tip, join_aligned, label,
-    narrow_points, principal_axis, ransac_lines, remove_thin, shaft_axis,
+    line_ends, narrow_points, principal_axis, ransac_lines, remove_thin, shaft_axis,
 };
 use crate::occupancy::{Cells, OccupancySettings, View};
-use crate::{Abstention, FusionLimits, Impact, LineObservation, fuse_lines};
+use crate::{
+    Abstention, FusionLimits, Impact, LineObservation, TipObservation, fuse_lines, fuse_with_tips,
+};
 
 /// Maps an image line through two pixels onto the board plane.
 pub trait LineMapper: Send {
@@ -101,6 +104,10 @@ pub struct Settings {
     pub line_sigma_mm: f64,
     /// Uncertainty of a principal-axis line used when no shaft fit exists.
     pub fallback_sigma_mm: f64,
+    /// Uncertainty along its line of where a camera sees the dart end, for
+    /// the impact with tip points (see [`crate::fuse_with_tips`]). A starting
+    /// value, not yet measured on the recordings.
+    pub tip_sigma_mm: f64,
     pub limits: FusionLimits,
     /// A camera sees an empty board when the pixels still differing from the
     /// last empty board are at most this share of what the visit's arrivals
@@ -148,6 +155,7 @@ impl Default for Settings {
             min_slices: 20,
             line_sigma_mm: 2.0,
             fallback_sigma_mm: 4.0,
+            tip_sigma_mm: 3.0,
             limits: FusionLimits {
                 min_angle_deg: 10.0,
                 max_residual_sigma: 3.0,
@@ -176,6 +184,12 @@ pub struct CameraChange {
     /// for drawing the detection over the frame.
     pub image_line: Option<[(f64, f64); 2]>,
     pub tip: Option<(f64, f64)>,
+    /// Where the dart's end may touch the board, on the board plane: the end
+    /// of the fitted line away from a visible flight, or both ends when no
+    /// flight settles which one is the tip. Empty without a line or mapping.
+    pub tip_candidates: Vec<BoardPoint>,
+    /// Time spent finding `tip_candidates`, in microseconds.
+    pub tip_micros: u64,
     /// How `line` was obtained.
     pub method: Option<LineMethod>,
     /// Other candidate lines, each with two image pixels on it, for the fusion
@@ -214,7 +228,13 @@ pub enum Event {
     Arrival {
         timestamp: f64,
         changes: Vec<CameraChange>,
+        /// From the cameras' lines alone.
         impact: Result<Impact, Abstention>,
+        /// The same lines refined by the cameras' tip points (see
+        /// [`fuse_tips`]); the consumer chooses which one to report.
+        tips: Result<Impact, Abstention>,
+        /// Time the tip points added, in microseconds.
+        tip_micros: u64,
     },
     /// What looked like an arrival on an empty board, while every camera
     /// still sees the board empty: exposure or lighting settling, not a dart.
@@ -585,6 +605,10 @@ impl Detector {
                 });
             }
             let impact = fuse_changes(&mut changes, &settings);
+            let started = Instant::now();
+            let tips = fuse_tips(&changes, &impact, &settings);
+            let tip_micros = changes.iter().map(|c| c.tip_micros).sum::<u64>()
+                + started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             self.scene_empty = false;
             for (total, change) in self.visit_pixels.iter_mut().zip(&changes) {
                 *total += change.changed_pixels;
@@ -593,6 +617,8 @@ impl Detector {
                 timestamp,
                 changes,
                 impact,
+                tips,
+                tip_micros,
             });
         }
         let remaining: Vec<usize> = reference
@@ -742,6 +768,8 @@ fn change(
         line: None,
         image_line: None,
         tip: None,
+        tip_candidates: Vec::new(),
+        tip_micros: 0,
         method: None,
         alternatives: Vec::new(),
         moves,
@@ -903,6 +931,30 @@ fn change(
                 line,
                 sigma_mm,
             });
+        // The dart's visible end touches the board, so the calibration maps it
+        // to the impact. Only pixels on the fitted line count: a stray piece
+        // beside the dart must not become its end.
+        let started = Instant::now();
+        if let (Some(mapper), Some(_)) = (mapper, out.line)
+            && let Some(ends) = line_ends(&points, (cx, cy), (dx, dy), 4.0)
+        {
+            let far_from_flight = flight.as_ref().map(|(flight, _)| {
+                let distance =
+                    |p: &(f64, f64)| (p.0 - flight.centre.0).hypot(p.1 - flight.centre.1);
+                if distance(&ends[0]) > distance(&ends[1]) {
+                    ends[0]
+                } else {
+                    ends[1]
+                }
+            });
+            out.tip_candidates = far_from_flight
+                .map_or(ends.to_vec(), |tip| vec![tip])
+                .into_iter()
+                .filter_map(|p| mapper.pixel_to_board(p))
+                .map(|(x, y)| BoardPoint::new(x, y))
+                .collect();
+        }
+        out.tip_micros = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
     }
     // Alternatives: sequential RANSAC on the shaft and barrel alone (wide slices,
     // the flight even edge-on, left out as the shaft fit does), so two parallel
@@ -1038,6 +1090,38 @@ pub fn fuse_changes(
         }
     }
     Ok(result)
+}
+
+/// The lines' impact refined by each camera's tip (see
+/// [`crate::fuse_with_tips`]). Where no flight settled which end of a dart is
+/// its tip, the end nearer the lines' impact is taken: the other end stands
+/// off the board and maps far beyond it. A camera whose line was replaced by
+/// an alternative has no tip, since its ends were found along the old line.
+pub fn fuse_tips(
+    changes: &[CameraChange],
+    lines_impact: &Result<Impact, Abstention>,
+    settings: &Settings,
+) -> Result<Impact, Abstention> {
+    let Ok(base) = lines_impact else {
+        return lines_impact.clone();
+    };
+    let tips: Vec<TipObservation> = changes
+        .iter()
+        .filter(|c| c.method != Some(LineMethod::Ransac))
+        .filter_map(|c| {
+            let point = c
+                .tip_candidates
+                .iter()
+                .min_by(|a, b| a.distance(base.point).total_cmp(&b.distance(base.point)))?;
+            Some(TipObservation {
+                camera: c.slot,
+                point: *point,
+                sigma_mm: settings.tip_sigma_mm,
+            })
+        })
+        .collect();
+    let lines: Vec<LineObservation> = changes.iter().filter_map(|c| c.line).collect();
+    fuse_with_tips(&lines, &tips, settings.limits)
 }
 
 #[cfg(test)]
@@ -1257,6 +1341,47 @@ mod tests {
         assert!(changes.iter().all(|c| c.line.is_some() && c.tip.is_some()));
         let point = impact.as_ref().expect("two lines through the bull").point;
         assert!(point.x.abs() < 3.0 && point.y.abs() < 3.0, "{point:?}");
+    }
+
+    #[test]
+    fn tip_points_cross_check_two_cameras() {
+        let run = |dart_1: GrayImage, dart_2: GrayImage| {
+            let mut detector = Detector::new(
+                vec![(1, Some(Box::new(Offset))), (2, Some(Box::new(Offset)))],
+                Settings::default(),
+            );
+            let mut t = 0.0;
+            let _ = feed(&mut detector, &mut t, &frame(&[]), 2.0);
+            let mut events = Vec::new();
+            let end = t + 2.0;
+            while t < end {
+                events.extend(detector.push(1, t, dart_1.clone()));
+                events.extend(detector.push(2, t, dart_2.clone()));
+                t += 0.1;
+            }
+            let [Event::Arrival { impact, tips, .. }] = events.as_slice() else {
+                panic!("expected one arrival");
+            };
+            let lines = impact.clone().expect("two lines through the bull");
+            let tips = tips.clone().expect("the lines placed the dart");
+            (lines, tips)
+        };
+        // Flights settle which end is the tip.
+        let (lines, tips) = run(
+            flighted_frame((100.0, 100.0), (160.0, 40.0)),
+            flighted_frame((100.0, 100.0), (40.0, 30.0)),
+        );
+        assert!(!lines.consistency_checked && lines.tip_cameras.is_empty());
+        assert!(tips.consistency_checked, "{tips:?}");
+        assert_eq!(tips.tip_cameras, vec![1, 2]);
+        assert!(tips.point.radius() < 3.0, "{:?}", tips.point);
+        // Without flights, the end nearer the lines' impact is the tip.
+        let (_, tips) = run(
+            frame(&[((100.0, 100.0), (160.0, 40.0))]),
+            frame(&[((100.0, 100.0), (40.0, 30.0))]),
+        );
+        assert_eq!(tips.tip_cameras, vec![1, 2]);
+        assert!(tips.point.radius() < 3.0, "{:?}", tips.point);
     }
 
     #[test]
@@ -1526,6 +1651,8 @@ mod tests {
             line: Some(line),
             image_line: None,
             tip: None,
+            tip_candidates: Vec::new(),
+            tip_micros: 0,
             method: Some(LineMethod::Shaft),
             alternatives: alternatives
                 .iter()

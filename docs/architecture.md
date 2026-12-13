@@ -101,8 +101,26 @@ and compatibility claims; it does not gate the native control foundation.
   It abstains when lines are too close to parallel. Three lines can detect
   disagreement but cannot attribute it, so a view is rejected only when at
   least three consistent views remain; otherwise it abstains. With exactly
-  two lines, agreement is reported as unverified. Angle and residual limits are
-  required inputs without defaults until recordings justify values.
+  two lines, agreement is reported as unverified. `FusionLimits` has no
+  `Default`; the live detector uses 10° and 3σ, chosen on the recordings.
+- **Tip points (`oche-vision`, trial, 2026-12-13):** the visible end of a dart
+  touches the board, so the homography maps it to the impact without any
+  camera pose. Per camera, the two ends of the changed pixels within 4 px of the
+  fitted line are found (the mean of the pixels within 1 px of each extreme);
+  a visible flight picks the far end, otherwise the end nearer the lines'
+  impact is taken, because the other end stands off the board and maps far
+  beyond it. Each tip enters the line solve as a line across its own camera's
+  line (σ 3 mm, a starting value), so it only adds the position along that
+  line and a two-camera impact becomes over-determined. Tips are less trusted
+  than lines (a dark steel point on a black segment hides the true end): a
+  tip beyond 3σ is dropped first, and when none is left or the lines then
+  disagree, the lines' result stands. Tips never place a dart the lines
+  abstain on. The idea came from comparing with the Autodarts 3.0 detector's
+  `tip_point` stage (an end point along the dart axis, refined to a sub-pixel
+  mean); nothing of its code is used. Both impacts are computed for every
+  arrival and `detection.tip_points` chooses the reported one, so the two can
+  be compared live (`MethodComparison`) and in `oche-replay`. Not yet replayed
+  on the recordings: synthetic tests only.
 - **Anchor detection (`oche-calibration::detect`):** from one empty-board frame,
   segments red/green pixels, bridges radial wires by dilation, identifies the
   double ring, treble ring, and bull as connected regions, and casts 1440 rays

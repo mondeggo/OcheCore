@@ -713,6 +713,45 @@ pub fn narrow_points(points: &[(f64, f64)], axis: &Axis, max_width_ratio: f64) -
         .collect()
 }
 
+/// The two ends of the points lying within `max_offset` px of the line through
+/// `point` along the unit `direction`: at each end, the mean of the points
+/// within 1 px of the farthest one along the line, so a single stray pixel
+/// does not decide it. Ordered from the back of `direction` to its front.
+pub fn line_ends(
+    points: &[(f64, f64)],
+    point: (f64, f64),
+    direction: (f64, f64),
+    max_offset: f64,
+) -> Option<[(f64, f64); 2]> {
+    let (d, c) = (direction, point);
+    let on_line: Vec<((f64, f64), f64)> = points
+        .iter()
+        .filter(|p| ((p.0 - c.0) * d.1 - (p.1 - c.1) * d.0).abs() <= max_offset)
+        .map(|p| (*p, (p.0 - c.0) * d.0 + (p.1 - c.1) * d.1))
+        .collect();
+    let (low, high) = on_line
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (_, t)| {
+            (lo.min(*t), hi.max(*t))
+        });
+    if !low.is_finite() {
+        return None;
+    }
+    let mean_where = |keep: &dyn Fn(f64) -> bool| {
+        let (mut sx, mut sy, mut n) = (0.0, 0.0, 0.0);
+        for (p, _) in on_line.iter().filter(|(_, t)| keep(*t)) {
+            sx += p.0;
+            sy += p.1;
+            n += 1.0;
+        }
+        (sx / n, sy / n)
+    };
+    Some([
+        mean_where(&|t| t <= low + 1.0),
+        mean_where(&|t| t >= high - 1.0),
+    ])
+}
+
 type Point = (f64, f64);
 
 /// Options of [`ransac_lines`].
@@ -1000,6 +1039,26 @@ mod tests {
             "{xs:?}"
         );
         assert!(found.ends.iter().all(|e| (e.1 - 51.0).abs() < 1.5));
+    }
+
+    #[test]
+    fn line_ends_ignore_pixels_off_the_line() {
+        // The 3 px bar from x = 50 to 149, and a stray pixel beyond its end
+        // but 10 px off the line.
+        let mut points: Vec<(f64, f64)> = (50..150)
+            .flat_map(|x| (50..53).map(move |y| (f64::from(x), f64::from(y))))
+            .collect();
+        points.push((170.0, 61.0));
+        let [back, front] = line_ends(&points, (100.0, 51.0), (1.0, 0.0), 4.0).unwrap();
+        assert!(
+            (back.0 - 50.5).abs() < 0.6 && (back.1 - 51.0).abs() < 0.1,
+            "{back:?}"
+        );
+        assert!(
+            (front.0 - 148.5).abs() < 0.6 && (front.1 - 51.0).abs() < 0.1,
+            "{front:?}"
+        );
+        assert!(line_ends(&points, (100.0, 0.0), (1.0, 0.0), 4.0).is_none());
     }
 
     #[test]

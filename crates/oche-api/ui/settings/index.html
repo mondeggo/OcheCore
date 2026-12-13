@@ -101,6 +101,7 @@
           </div>
           <p class="accuracy-summary" id="accuracy-summary" aria-live="polite"></p>
           <p class="hint settings-row">Every dart the cameras report counts: right unless you correct it to another score, or uncertain (?). Demo darts do not count. A full configuration reset also clears it.</p>
+          <div class="method-compare settings-row" id="method-comparison" aria-live="polite"></div>
         </section>
       </div>
 
@@ -136,8 +137,16 @@
               <label for="camera-fps">Frame rate</label>
               <select id="camera-fps"></select>
             </div>
+            <div class="field">
+              <label for="detection-tip-points">Scoring</label>
+              <select id="detection-tip-points">
+                <option value="false">Dart lines</option>
+                <option value="true">Lines + tip points (trial)</option>
+              </select>
+            </div>
           </div>
           <p class="hint settings-row">Resolution and frame rate apply to every camera. Each change is saved at once.</p>
+          <p class="hint settings-row">Scoring: tip points also use where each camera sees the dart end, which cross-checks two cameras. Every dart is scored both ways, whichever you pick; Accuracy compares them.</p>
         </section>
 
         <section class="panel" aria-labelledby="backup-title">

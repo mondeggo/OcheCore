@@ -4,7 +4,7 @@ pub mod live;
 pub mod resources;
 pub mod storage;
 
-pub use corrections::ArrivalEvidence;
+pub use corrections::{ArrivalEvidence, MethodLabels};
 
 use oche_domain::*;
 use std::{
@@ -321,6 +321,9 @@ impl Engine {
                 self.accuracy = Accuracy::starting_now();
                 // Darts already on the board were counted before; leave them out.
                 self.detected.fill(None);
+                for evidence in self.evidence.iter_mut().flatten() {
+                    evidence.methods = None;
+                }
                 self.save_accuracy();
                 "accuracy_reset"
             }
@@ -518,7 +521,31 @@ impl Engine {
         }
     }
 
+    /// Ends the visit, first counting its darts in the method comparison: no
+    /// correction can come once they are gone.
     fn clear_throws(&mut self) {
+        let methods = &mut self.accuracy.methods;
+        let before = methods.clone();
+        for (throw, evidence) in self.throws.iter().zip(&self.evidence) {
+            let Some(labels) = evidence.as_ref().and_then(|e| e.methods.as_ref()) else {
+                continue;
+            };
+            methods.timed += 1;
+            methods.tip_micros = methods.tip_micros.saturating_add(labels.tip_micros);
+            // An uncertain dart nobody corrected has no known true label.
+            if throw.uncertain && !throw.corrected {
+                methods.unjudged += 1;
+                continue;
+            }
+            let truth = Some(&throw.label);
+            methods.darts += 1;
+            methods.lines_right += u64::from(labels.lines.as_ref() == truth);
+            methods.tips_right += u64::from(labels.tips.as_ref() == truth);
+            methods.disagreed += u64::from(labels.lines != labels.tips);
+        }
+        if self.accuracy.methods != before {
+            self.save_accuracy();
+        }
         self.throws.clear();
         self.evidence.clear();
         self.detected.clear();
@@ -715,6 +742,7 @@ mod tests {
                 detection: "arrival; impact S1".into(),
                 before: vec![(1, b"before".to_vec())],
                 after: vec![(1, b"after".to_vec())],
+                methods: None,
             }),
         );
         // The throw's own event carries the detected position.
@@ -1032,6 +1060,89 @@ mod tests {
                 .iter()
                 .any(|event| event.kind == "accuracy_reset")
         );
+    }
+
+    #[test]
+    fn both_methods_are_judged_against_the_final_labels_when_the_visit_ends() {
+        let (_dir, mut e) = engine(Mode::Live);
+        let labels = |lines: Option<&str>, tips: Option<&str>| {
+            Some(ArrivalEvidence {
+                methods: Some(MethodLabels {
+                    lines: lines.map(Into::into),
+                    tips: tips.map(Into::into),
+                    tip_micros: 40,
+                }),
+                ..ArrivalEvidence::default()
+            })
+        };
+        let correct = |e: &mut Engine, dart: u8, label: &str| {
+            let s = e.snapshot();
+            e.command(Command::CorrectThrow {
+                dart,
+                label: label.into(),
+                expected_revision: s.revision,
+                expected_session_id: s.session_id,
+                position: None,
+            })
+            .unwrap();
+        };
+        e.command(Command::Start).unwrap();
+        e.observe(Observation::Baseline);
+        // Kept as reported: both agree.
+        e.observe_with(
+            Observation::Arrival(Some(("T20".into(), 60))),
+            labels(Some("T20"), Some("T20")),
+        );
+        // The lines were reported and corrected to what the tips said.
+        e.observe_with(
+            Observation::Arrival(Some(("S1".into(), 1))),
+            labels(Some("S1"), Some("T1")),
+        );
+        // Uncertain to the lines, placed by the tips, never corrected.
+        e.observe_with(
+            Observation::Uncertain("lines disagree".into()),
+            labels(None, Some("S5")),
+        );
+        correct(&mut e, 2, "T1");
+        assert_eq!(
+            e.snapshot().accuracy.methods,
+            MethodComparison::default(),
+            "nothing counts while the visit can still be corrected"
+        );
+        e.observe(Observation::Removal { empty: true });
+        let methods = e.snapshot().accuracy.methods;
+        assert_eq!(
+            methods,
+            MethodComparison {
+                darts: 2,
+                lines_right: 1,
+                tips_right: 2,
+                disagreed: 1,
+                unjudged: 1,
+                tip_micros: 120,
+                timed: 3,
+            }
+        );
+        // A visit reset ends the visit too; a corrected uncertain dart counts.
+        e.observe_with(
+            Observation::Uncertain("lines disagree".into()),
+            labels(None, Some("D16")),
+        );
+        correct(&mut e, 1, "D16");
+        e.command(Command::Reset).unwrap();
+        let methods = e.snapshot().accuracy.methods;
+        assert_eq!(
+            (methods.darts, methods.lines_right, methods.tips_right),
+            (3, 1, 3)
+        );
+        // Resetting the count leaves darts already on the board out of it.
+        e.observe_with(
+            Observation::Arrival(Some(("S20".into(), 20))),
+            labels(Some("S20"), Some("S20")),
+        );
+        e.command(Command::ResetAccuracy).unwrap();
+        e.command(Command::Reset).unwrap();
+        assert_eq!(e.snapshot().accuracy.methods, MethodComparison::default());
     }
 
     #[test]

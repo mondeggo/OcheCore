@@ -1162,7 +1162,8 @@ function cameraChoices(inventory, cameras) {
 }
 
 /* Fills the settings that apply to every camera: #camera-resolution,
-   #camera-fps, #detection-speed and #detection-standby. */
+   #camera-fps, #detection-speed and #detection-standby, and
+   #detection-tip-points where the page has it. */
 function renderDetectionSettings(snapshot, inventory) {
   const { cameras, detection } = snapshot.config;
   const choices = cameraChoices(inventory, cameras);
@@ -1172,6 +1173,8 @@ function renderDetectionSettings(snapshot, inventory) {
     options(choices.frameRates.map(fps => [fps, `${fps} fps`]), cameras[0].fps);
   document.getElementById("detection-speed").innerHTML = options(SPEEDS, detection.speed);
   document.getElementById("detection-standby").innerHTML = options(STANDBY, detection.standby_seconds);
+  const tipPoints = document.getElementById("detection-tip-points");
+  if (tipPoints) tipPoints.value = String(Boolean(detection.tip_points));
 }
 
 /* Config changes for one of those fields. Every camera gets the same
@@ -1191,6 +1194,7 @@ function detectionChanges(snapshot, id, value) {
   if (id === "camera-fps") return cameras.map(camera => [`cameras.${camera.slot}.fps`, value]);
   if (id === "detection-speed") return [["detection.speed", value]];
   if (id === "detection-standby") return [["detection.standby_seconds", value]];
+  if (id === "detection-tip-points") return [["detection.tip_points", value]];
   return [];
 }
 
@@ -2142,6 +2146,7 @@ function configEntries(config) {
     ["server.port", config.server.port],
     ["detection.speed", config.detection.speed],
     ["detection.standby_seconds", config.detection.standby_seconds],
+    ["detection.tip_points", Boolean(config.detection.tip_points)],
     ["debug.save_corrections", Boolean(config.debug?.save_corrections)],
     ["debug.keep_corrections", config.debug?.keep_corrections ?? 200],
     ["cameras.count", config.cameras.length]
@@ -2279,9 +2284,39 @@ function accuracySummary(accuracy = {}) {
   return `${percent}% · ${right} of ${darts} right · ${corrected} corrected · ${uncertain} uncertain`;
 }
 
+/* Both scoring methods against the final labels, as
+   `MethodComparison::summary` counts them, with the one in use marked. */
+function methodComparison(accuracy = {}, tipPoints = false) {
+  const {
+    darts = 0, lines_right = 0, tips_right = 0, disagreed = 0,
+    unjudged = 0, tip_micros = 0, timed = 0
+  } = accuracy.methods || {};
+  if (!darts) {
+    return `<p class="hint">Lines vs tip points: no finished visits yet. Every dart is scored both ways and counts once its darts are taken out.</p>`;
+  }
+  const row = (name, right, inUse) => {
+    const percent = Math.round(right * 100 / darts);
+    return `
+      <div class="method-row">
+        <span class="method-name">${name}${inUse ? ' <span class="method-tag">in use</span>' : ""}</span>
+        <span class="method-bar" aria-hidden="true"><span style="width: ${percent}%"></span></span>
+        <span class="method-score">${percent}% · ${right} of ${darts}</span>
+      </div>`;
+  };
+  const notes = [`${disagreed} disagreed`];
+  if (unjudged) notes.push(`${unjudged} uncertain left out`);
+  if (timed) notes.push(`tip points add ${(tip_micros / timed / 1000).toFixed(2)} ms per dart`);
+  return `
+    <h3 class="method-title">Lines vs tip points</h3>
+    ${row("Dart lines", lines_right, !tipPoints)}
+    ${row("Lines + tip points", tips_right, tipPoints)}
+    <p class="hint">${notes.join(" · ")}. Right means the score you kept or corrected to. You only see the method in use, so a mistake both make alike goes unnoticed.</p>`;
+}
+
 function initSettingsPage() {
   initBackup();
   const accuracy = document.getElementById("accuracy-summary");
+  const comparison = document.getElementById("method-comparison");
   const resetAccuracy = document.getElementById("reset-accuracy");
   resetAccuracy.addEventListener("click", async () => {
     if (!window.confirm("Start the accuracy count again from zero? This cannot be undone.")) return;
@@ -2323,6 +2358,7 @@ function initSettingsPage() {
     const since = snapshot.accuracy?.since_unix_ms;
     accuracy.textContent = accuracySummary(snapshot.accuracy) +
       (since ? ` · since ${new Date(since).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })}` : "");
+    comparison.innerHTML = methodComparison(snapshot.accuracy, snapshot.config.detection.tip_points);
     if (document.activeElement !== saveCorrections) {
       saveCorrections.value = String(Boolean(snapshot.config.debug?.save_corrections));
     }

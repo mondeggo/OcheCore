@@ -22,14 +22,22 @@ use tokio::sync::{mpsc, watch};
 const TABS: [&str; 2] = ["1 Board", "2 Events"];
 const BOARD_FIELDS: [&str; 3] = ["board.name", "server.bind", "server.port"];
 const BOARD_LABELS: [&str; 3] = ["Name", "IP address", "Port"];
-/// Shown in this order under DETECTION SETTINGS; the last two apply to every camera.
-const DETECTION_FIELDS: [&str; 4] = [
+/// Shown in this order under DETECTION SETTINGS; resolution and FPS apply to
+/// every camera.
+const DETECTION_FIELDS: [&str; 5] = [
     "detection.speed",
     "detection.standby_seconds",
     "cameras.*.resolution",
     "cameras.*.fps",
+    "detection.tip_points",
 ];
-const DETECTION_LABELS: [&str; 4] = ["Detection speed", "Standby after (s)", "Resolution", "FPS"];
+const DETECTION_LABELS: [&str; 5] = [
+    "Detection speed",
+    "Standby after (s)",
+    "Resolution",
+    "FPS",
+    "Tip points",
+];
 const DART_START: usize = BOARD_FIELDS.len();
 /// Fields with a button on each camera row; resolution and FPS are edited for
 /// all cameras at once, the 20 reference by `orient`, and the rest by `config set`.
@@ -815,6 +823,7 @@ fn editable(
         "detection.standby_seconds" => [0, 300, 600, 900, 1800, 3600]
             .map(|v| v.to_string())
             .to_vec(),
+        "detection.tip_points" => vec!["off".into(), "on".into()],
         _ => vec![],
     };
     Ok((key.into(), value, choices))
@@ -913,6 +922,12 @@ fn config_value(s: &Snapshot, key: &str) -> String {
         "board.name" => s.config.board.name.clone(),
         "detection.speed" => s.config.detection.speed.as_str().into(),
         "detection.standby_seconds" => s.config.detection.standby_seconds.to_string(),
+        "detection.tip_points" => if s.config.detection.tip_points {
+            "on"
+        } else {
+            "off"
+        }
+        .into(),
         "server.bind" => s.config.server.bind.to_string(),
         "server.port" => s.config.server.port.to_string(),
         "cameras.*.resolution" => common_mode(s, true),
@@ -1070,6 +1085,13 @@ fn render(frame: &mut Frame, ui: &mut Ui, view: &View, _endpoint: &str) -> Vec<H
             "accuracy",
             plain(&s.accuracy.summary())
         )));
+        if s.accuracy.methods.timed > 0 {
+            lines.push(Line::raw(format!(
+                "  {:27} {}",
+                "lines vs tip points",
+                plain(&s.accuracy.methods.summary())
+            )));
+        }
         lines.push(Line::raw(""));
         lines.push(Line::styled("CONTROLS", selection(true)));
         controls_row = Some(lines.len());
@@ -1917,9 +1939,19 @@ mod tests {
             corrected: 1,
             uncertain: 1,
             since_unix_ms: 0,
+            methods: oche_domain::MethodComparison {
+                darts: 19,
+                lines_right: 18,
+                tips_right: 19,
+                disagreed: 1,
+                unjudged: 1,
+                tip_micros: 600,
+                timed: 20,
+            },
         };
         let (_, text) = draw(&mut ui, &view, 110, 30);
         assert!(text.contains("90% · 18 of 20 right · 1 corrected · 1 uncertain"));
+        assert!(text.contains("lines 95% · with tip points 100% · of 19 darts · 1 disagreed"));
 
         // Cancelling sends nothing; typing does not change the question.
         click(&mut ui, &view, MouseAction::Key(KeyCode::Char('a')), &tx);

@@ -229,6 +229,29 @@ mod tests {
     }
 
     #[test]
+    fn files_saved_before_tip_points_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("board.toml");
+        let store = Store::acquire(&path).unwrap();
+        let config = store.initialize().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("tip_points = false"));
+        fs::write(&path, text.replace("tip_points = false\n", "")).unwrap();
+        assert!(!read(&path).unwrap().detection.tip_points);
+        let board = config.board.id;
+        fs::write(
+            store.accuracy_path(),
+            format!(
+                r#"{{"schema_version": 1, "board_id": "{board}", "accuracy": {{"darts": 5, "corrected": 1, "uncertain": 0, "since_unix_ms": 7}}}}"#
+            ),
+        )
+        .unwrap();
+        let accuracy = store.load_accuracy(board).unwrap().unwrap();
+        assert_eq!(accuracy.darts, 5);
+        assert_eq!(accuracy.methods, oche_domain::MethodComparison::default());
+    }
+
+    #[test]
     fn invalid_config_does_not_replace_the_previous_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("board.toml");
@@ -251,6 +274,11 @@ mod tests {
             corrected: 1,
             uncertain: 0,
             since_unix_ms: 7,
+            methods: oche_domain::MethodComparison {
+                darts: 2,
+                tips_right: 2,
+                ..Default::default()
+            },
         };
         store.save_accuracy(board, &counted).unwrap();
         assert_eq!(store.load_accuracy(board).unwrap(), Some(counted));

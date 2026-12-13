@@ -403,6 +403,10 @@ async fn execute(args: Args) -> Result<()> {
                 print_json(&snapshot.accuracy)?;
             } else {
                 println!("Accuracy: {}", snapshot.accuracy.summary());
+                println!(
+                    "Lines vs tip points: {}",
+                    snapshot.accuracy.methods.summary()
+                );
             }
         }
         Some(Action::Orient) => orient(&client, args.json).await?,

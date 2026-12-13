@@ -1282,6 +1282,70 @@ select {
   font-weight: 700;
 }
 
+/* Settings: the two scoring methods side by side, one bar each. */
+.method-compare {
+  display: grid;
+  gap: 0.45rem;
+}
+
+.method-title {
+  font-size: 0.9rem;
+}
+
+.method-row {
+  display: grid;
+  grid-template-columns: minmax(8.5rem, auto) 1fr auto;
+  gap: 0.6rem;
+  align-items: center;
+  font-size: 0.8rem;
+}
+
+.method-name {
+  font-weight: 800;
+}
+
+.method-tag {
+  margin-left: 0.25rem;
+  padding: 0.05rem 0.4rem;
+  border: 1px solid var(--ink);
+  border-radius: 999px;
+  background: var(--lime);
+  font-size: 0.68rem;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.method-bar {
+  height: 0.6rem;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--canvas);
+}
+
+.method-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--green);
+}
+
+.method-score {
+  font-family: var(--mono);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+@media (max-width: 480px) {
+  .method-row {
+    grid-template-columns: 1fr auto;
+  }
+
+  .method-bar {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+}
+
 .event-feed {
   flex: 1;
   min-height: 0;

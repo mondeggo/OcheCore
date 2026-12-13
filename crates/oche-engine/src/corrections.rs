@@ -16,6 +16,17 @@ pub struct ArrivalEvidence {
     /// Each camera's JPEG of the settled scene before and after the dart.
     pub before: Vec<(u8, Vec<u8>)>,
     pub after: Vec<(u8, Vec<u8>)>,
+    /// What each scoring method made of the dart, for [`MethodComparison`].
+    pub methods: Option<MethodLabels>,
+}
+
+/// The label each scoring method gave a dart; `None` when it was uncertain.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MethodLabels {
+    pub lines: Option<String>,
+    pub tips: Option<String>,
+    /// Time the tip points added, in microseconds.
+    pub tip_micros: u64,
 }
 
 /// Everything an entry records besides the pictures.
@@ -90,6 +101,11 @@ pub fn save(debug: &Path, correction: &Correction, keep: usize) -> std::io::Resu
         },
         "visit": snapshot.throws.iter().map(|t| &t.label).collect::<Vec<_>>(),
         "detection": evidence.map(|e| e.detection.as_str()),
+        "methods": evidence.and_then(|e| e.methods.as_ref()).map(|m| serde_json::json!({
+            "lines": m.lines,
+            "tip_points": m.tips,
+            "tip_micros": m.tip_micros,
+        })),
         "pictures": pictures,
         "pictures_note": "before: the settled scene before this dart; after: the settled scene the detector reported it in",
         "detection_settings": snapshot.config.detection,

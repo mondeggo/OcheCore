@@ -27,6 +27,7 @@ event behavior is not a drop-in replacement.
 | Camera discovery and capture (V4L2, MJPEG) | Implemented on the board's three cameras |
 | Calibration from the wire grid, orientation of the 20, measured board radii | Implemented; checked on recordings, not against physical measurements |
 | Dart detection, multi-camera fusion, takeout, off-board masking | Implemented; replayed on four labelled sessions, no accuracy figures |
+| Tip points as a second scoring method, compared live against the lines | Implemented as an opt-in trial; synthetic tests only, not yet replayed |
 | Corrections with saved evidence for analysis | Implemented |
 | Autodarts local board state (`/api/state`, `/api/events`) | Implemented from one captured session; contract-tested, not yet run with an unchanged client |
 | Lens correction, one-camera scoring, measured performance budgets | Not started |
@@ -111,6 +112,9 @@ protocol discovery.
 
 - [ ] Accuracy on held-out labelled sessions, per camera count, reported as the
   measurements below.
+- [ ] Replay the tip-point method (`detection.tip_points`) on the labelled
+  sessions against the lines alone, tune its 3 mm sigma, and decide whether it
+  becomes the default.
 - [ ] One-camera scoring from a visible entry point, with explicit abstention, if
   wanted later.
 

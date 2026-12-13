@@ -25,6 +25,7 @@ oche-core config export               # connected daemon's configuration
 oche-core config set board.name "Basement board"
 oche-core config set detection.speed low
 oche-core config set detection.standby_seconds 1800
+oche-core config set detection.tip_points true   # report the tip-point method
 oche-core config set cameras.count 3
 oche-core config set cameras.1.device /dev/v4l/by-path/REPLACE_WITH_DEVICE
 oche-core config set cameras.1.width 1280
@@ -73,6 +74,24 @@ survives restarts. It starts again from zero with `oche-core accuracy --reset`,
 an old count). Darts on the board at a reset are left out of the new count. It
 reflects your own corrections, so a dart nobody corrected counts as right; it
 is not an independent accuracy measurement.
+
+### Lines vs tip points
+
+Every dart is scored two ways: by the cameras' dart lines alone, and with each
+camera's **tip point** as well (where it sees the dart end touch the board),
+which cross-checks even two cameras. **Scoring** in Settings → Detection, the
+**Tip points** row in the terminal UI, or `config set detection.tip_points`
+chooses which score is reported; it takes effect from the next dart, without
+restarting the cameras. Tip points are a trial: they are not yet measured on
+recordings.
+
+Settings → Accuracy, `oche-core accuracy` and the terminal UI compare the two
+methods. A visit's darts count once they are taken out (or the visit is reset):
+each method is right when its score is the one you kept or corrected to.
+Uncertain darts you did not fill in are left out. You only see the reported
+method's score, so correct every wrong dart for a fair comparison; a mistake
+both methods make alike goes unnoticed. **Reset** clears the comparison with the
+count.
 
 The setup listen address belongs to this board: loopback permits local clients,
 and `0.0.0.0` listens on all IPv4 interfaces. `--host` selects a daemon to manage;

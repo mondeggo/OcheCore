@@ -426,6 +426,8 @@ fn main() -> Result<()> {
                         timestamp,
                         changes,
                         impact,
+                        tips,
+                        tip_micros,
                     } => {
                         println!("event {n}: {:.2} s arrival", timestamp - origin);
                         darts::print_changes(changes);
@@ -440,6 +442,21 @@ fn main() -> Result<()> {
                                 i.consistency_checked
                             ),
                             Err(a) => println!("  abstained: {a:?}"),
+                        }
+                        // The same dart with tip points, for comparing the
+                        // two methods against the session's labels.
+                        match tips {
+                            Ok(i) if !i.tip_cameras.is_empty() => println!(
+                                "  with tip points {}; sigma {:.1}/{:.1} mm; tips from cameras {:?}; +{tip_micros} µs",
+                                darts::describe(i.point, &board),
+                                i.semi_axes_mm.0,
+                                i.semi_axes_mm.1,
+                                i.tip_cameras
+                            ),
+                            Ok(_) => println!(
+                                "  with tip points: no tip agreed, same as the lines; +{tip_micros} µs"
+                            ),
+                            Err(_) => println!("  with tip points: abstained as well"),
                         }
                         let point = impact.as_ref().ok().map(|i| i.point);
                         if let Some(point) = point {

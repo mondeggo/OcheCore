@@ -220,8 +220,8 @@ def main():
                     eventually(lambda: cli("status")["config"]["board"]["name"] == "Mouse room")
                     settle_ui()
                     # Detection speed is below the visible rows with two cameras: Up
-                    # from the board name wraps to the four detection settings.
-                    os.write(master, b"\x1b[A" * 4 + b"\r")
+                    # from the board name wraps to the five detection settings.
+                    os.write(master, b"\x1b[A" * 5 + b"\r")
                     settle_ui()
                     os.write(master, b"\x1b[C\r")
                     eventually(lambda: cli("status")["config"]["detection"]["speed"] == "high")

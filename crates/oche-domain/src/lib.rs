@@ -79,6 +79,11 @@ pub struct DetectionConfig {
     pub speed: Speed,
     /// Zero disables standby. Status polling does not count as activity.
     pub standby_seconds: u64,
+    /// Score darts with each camera's tip point as well as its dart line.
+    /// Both are worked out for every dart either way, and compared in
+    /// [`Accuracy::methods`]; this chooses the one reported.
+    #[serde(default)]
+    pub tip_points: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -193,6 +198,7 @@ impl Default for Config {
             detection: DetectionConfig {
                 speed: Speed::Default,
                 standby_seconds: 900,
+                tip_points: false,
             },
             cameras: (1..=MIN_SCORING_CAMERAS as u8)
                 .map(CameraConfig::new)
@@ -292,13 +298,8 @@ impl Config {
                     v => v.parse().map_err(|_| "use 50, 100, 200 or all")?,
                 }
             }
-            "debug.save_corrections" => {
-                next.debug.save_corrections = match value.trim() {
-                    "true" | "on" | "1" => true,
-                    "false" | "off" | "0" => false,
-                    _ => return Err("use true or false".into()),
-                }
-            }
+            "debug.save_corrections" => next.debug.save_corrections = switch(value)?,
+            "detection.tip_points" => next.detection.tip_points = switch(value)?,
             "detection.standby_seconds" => {
                 next.detection.standby_seconds =
                     value.parse().map_err(|_| "invalid standby timeout")?
@@ -361,6 +362,15 @@ impl Config {
         }
         next.validate()?;
         Ok(next)
+    }
+}
+
+/// An on/off setting's value.
+fn switch(value: &str) -> Result<bool, String> {
+    match value.trim() {
+        "true" | "on" | "1" => Ok(true),
+        "false" | "off" | "0" => Ok(false),
+        _ => Err("use true or false".into()),
     }
 }
 
@@ -470,6 +480,65 @@ pub struct Accuracy {
     pub uncertain: u64,
     /// When counting started; 0 when unknown.
     pub since_unix_ms: u64,
+    /// The same darts as scored by the dart lines alone and with tip points.
+    #[serde(default)]
+    pub methods: MethodComparison,
+}
+
+/// How the live detector's darts would have scored by each method, whichever
+/// one was reported. A dart counts once its visit ends (takeout or reset),
+/// when no more corrections can come: its true label is then the reported
+/// one, or the operator's correction. The operator only sees the reported
+/// method's label, so an error both methods make alike goes unnoticed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MethodComparison {
+    /// Darts whose true label is known.
+    pub darts: u64,
+    /// Of those, darts the dart lines alone scored right.
+    pub lines_right: u64,
+    /// Of those, darts the lines with tip points scored right.
+    pub tips_right: u64,
+    /// Of those, darts the two methods scored differently.
+    pub disagreed: u64,
+    /// Uncertain darts left uncorrected: the true label is unknown, so they
+    /// are not in `darts`.
+    pub unjudged: u64,
+    /// Time the tip points added, summed over `timed` darts, in microseconds.
+    pub tip_micros: u64,
+    pub timed: u64,
+}
+
+impl MethodComparison {
+    /// Whole percentages of `darts` each method scored right, lines first.
+    pub fn percents(&self) -> Option<(u64, u64)> {
+        let percent = |right: u64| (right * 200 + self.darts) / (self.darts * 2);
+        (self.darts > 0).then(|| (percent(self.lines_right), percent(self.tips_right)))
+    }
+
+    /// Mean time the tip points added per dart, in milliseconds.
+    pub fn tip_ms(&self) -> Option<f64> {
+        (self.timed > 0).then(|| self.tip_micros as f64 / self.timed as f64 / 1000.0)
+    }
+
+    /// One line, for example
+    /// `lines 95% · with tip points 97% · of 60 darts · 3 disagreed · +0.04 ms`.
+    pub fn summary(&self) -> String {
+        let Some((lines, tips)) = self.percents() else {
+            return "no finished visits yet".into();
+        };
+        let mut text = format!(
+            "lines {lines}% · with tip points {tips}% · of {} darts · {} disagreed",
+            self.darts, self.disagreed
+        );
+        if self.unjudged > 0 {
+            text.push_str(&format!(" · {} uncertain left out", self.unjudged));
+        }
+        if let Some(ms) = self.tip_ms() {
+            text.push_str(&format!(" · +{ms:.2} ms per dart"));
+        }
+        text
+    }
 }
 
 impl Accuracy {
@@ -1018,7 +1087,7 @@ mod tests {
             darts: 60,
             corrected: 2,
             uncertain: 1,
-            since_unix_ms: 0,
+            ..Accuracy::default()
         };
         assert_eq!(some.right(), 57);
         assert_eq!(some.percent(), Some(95));
@@ -1033,6 +1102,47 @@ mod tests {
             ..Accuracy::default()
         };
         assert_eq!(half.percent(), Some(93));
+    }
+
+    #[test]
+    fn the_method_comparison_reads_as_one_line() {
+        let none = MethodComparison::default();
+        assert_eq!(none.percents(), None);
+        assert_eq!(none.summary(), "no finished visits yet");
+        let some = MethodComparison {
+            darts: 40,
+            lines_right: 37,
+            tips_right: 39,
+            disagreed: 3,
+            unjudged: 1,
+            tip_micros: 2_050,
+            timed: 41,
+        };
+        assert_eq!(some.percents(), Some((93, 98)));
+        assert_eq!(
+            some.summary(),
+            "lines 93% · with tip points 98% · of 40 darts · 3 disagreed · 1 uncertain left out · +0.05 ms per dart"
+        );
+    }
+
+    #[test]
+    fn tip_points_are_off_by_default_and_switch_like_other_settings() {
+        let config = Config::default();
+        assert!(!config.detection.tip_points);
+        let change = |value: &str| ConfigChange {
+            key: "detection.tip_points".into(),
+            value: value.into(),
+            expected_revision: None,
+        };
+        assert!(config.changed(&change("on")).unwrap().detection.tip_points);
+        assert!(
+            !config
+                .changed(&change("false"))
+                .unwrap()
+                .detection
+                .tip_points
+        );
+        assert!(config.changed(&change("maybe")).is_err());
     }
 
     #[test]

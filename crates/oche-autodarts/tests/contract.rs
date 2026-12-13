@@ -225,6 +225,7 @@ fn a_detected_dart_is_sent_where_the_cameras_placed_it() {
             detection: String::new(),
             before: Vec::new(),
             after: Vec::new(),
+            methods: None,
         }),
     );
     let mut sent = Vec::new();

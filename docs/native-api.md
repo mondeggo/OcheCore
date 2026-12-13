@@ -37,6 +37,18 @@ in `board.accuracy.json` (schema version 1, with the board ID) beside the
 configuration; a file for another board ID is ignored, and `config reset`
 deletes it. A failure to save is logged and the count in memory stays current.
 
+`accuracy.methods` compares the two ways the live detector scores every dart:
+by the dart lines alone and with tip points (`detection.tip_points`, `true` or
+`false`, default `false`, chooses the one reported). A visit's darts are counted
+when it ends, by takeout or `reset`, against their final labels: the reported
+label, or the correction. It holds `darts` (darts with a known label),
+`lines_right` and `tips_right` (of those, darts each method labelled the
+same), `disagreed` (darts the methods labelled differently), `unjudged`
+(uncertain darts left uncorrected, not in `darts`), and `tip_micros` over
+`timed` darts (time the tip points added). `reset_accuracy` clears it too, and
+files saved before it existed load with zeros. Operators only see the reported
+method's label, so an error both methods make alike is not noticed.
+
 `calibrate` needs live mode, a running board, an empty and lit board, and an
 orientation for each camera: `cameras.<slot>.hint` (pixel `x,y` of the 20
 segment) or a previous calibration of that slot. Without `camera` it measures
@@ -79,7 +91,8 @@ writes a folder `<time>-dart<N>-<detected>-to-<corrected>` into `debug/` beside
 the configuration file (`/data/ochecore/debug` in the container image). It holds
 `entry.json` (board, session, dart, detected label, score, uncertainty and
 position, corrected label, score and position, the visit, the detector's
-description of the arrival and of each camera's view, detection and camera
+description of the arrival and of each camera's view, the label each scoring
+method gave (`methods`: `lines`, `tip_points`, `null` when uncertain), detection and camera
 settings, camera status, and the calibration record) and, for live darts, each
 camera's JPEG of the settled scene before the dart (`before-camN.jpg`) and the
 one it was reported in (`after-camN.jpg`). Pictures are kept in memory only for

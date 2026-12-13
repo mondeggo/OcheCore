@@ -17,12 +17,12 @@ use oche_calibration::{Homography, Pixel, refine};
 use oche_capture::{Camera, CameraSpec};
 use oche_domain::board::{BoardDimensions, BoardPoint};
 use oche_domain::*;
-use oche_vision::Abstention;
 use oche_vision::image::RgbImage;
 use oche_vision::live::{CameraChange, Detector, Event, LineMapper, Settings};
 use oche_vision::mask::dart_ends;
+use oche_vision::{Abstention, Impact};
 
-use crate::{ArrivalEvidence, Engine, Observation, error};
+use crate::{ArrivalEvidence, Engine, MethodLabels, Observation, error};
 
 /// A calibration is rejected when any camera's wire points fit worse than this.
 const MAX_WIRE_RMS_MM: f64 = 1.0;
@@ -595,7 +595,10 @@ fn describe(event: &Event, board: &BoardDimensions) -> String {
             views(changes)
         ),
         Event::Arrival {
-            changes, impact, ..
+            changes,
+            impact,
+            tips,
+            ..
         } => {
             let result = match impact {
                 Ok(i) => {
@@ -612,7 +615,21 @@ fn describe(event: &Event, board: &BoardDimensions) -> String {
                 }
                 Err(abstention) => format!("no impact: {abstention:?}"),
             };
-            format!("arrival; {result}; {}", views(changes))
+            let with_tips = match tips {
+                Ok(i) if i.tip_cameras.is_empty() => "no tip agreed".to_string(),
+                Ok(i) => format!(
+                    "{} at ({:.1}, {:.1}) mm, tips from cameras {:?}",
+                    board.hit(i.point).label(),
+                    i.point.x,
+                    i.point.y,
+                    i.tip_cameras
+                ),
+                Err(_) => "no impact".to_string(),
+            };
+            format!(
+                "arrival; {result}; with tip points: {with_tips}; {}",
+                views(changes)
+            )
         }
     }
 }
@@ -762,13 +779,35 @@ fn start(
                     save_images(dir, arrivals, changes, verbose);
                 }
                 let now = pictures();
+                // Both methods ran; the setting, read as each dart arrives,
+                // decides which one is reported.
+                let tip_points = match engine.lock() {
+                    Ok(engine) => engine.config().detection.tip_points,
+                    Err(_) => return,
+                };
+                let label = |result: &Result<Impact, Abstention>| {
+                    result.as_ref().ok().map(|i| board.hit(i.point).label())
+                };
                 let evidence = match &event {
-                    Event::Arrival { impact, .. } => Some(ArrivalEvidence {
-                        position: impact.as_ref().ok().map(|i| [i.point.x, i.point.y]),
-                        detection: describe(&event, &board),
-                        before: std::mem::take(&mut scene),
-                        after: now.clone(),
-                    }),
+                    Event::Arrival {
+                        impact,
+                        tips,
+                        tip_micros,
+                        ..
+                    } => {
+                        let reported = if tip_points { tips } else { impact };
+                        Some(ArrivalEvidence {
+                            position: reported.as_ref().ok().map(|i| [i.point.x, i.point.y]),
+                            detection: describe(&event, &board),
+                            before: std::mem::take(&mut scene),
+                            after: now.clone(),
+                            methods: Some(MethodLabels {
+                                lines: label(impact),
+                                tips: label(tips),
+                                tip_micros: *tip_micros,
+                            }),
+                        })
+                    }
                     _ => None,
                 };
                 scene = now;
@@ -781,8 +820,11 @@ fn start(
                     Event::Disturbance { .. } | Event::Dismissed { .. } => Observation::Disturbance,
                     Event::Removal { empty, .. } => Observation::Removal { empty },
                     Event::Arrival {
-                        impact, changes, ..
-                    } => match impact {
+                        impact,
+                        tips,
+                        changes,
+                        ..
+                    } => match if tip_points { tips } else { impact } {
                         Ok(i) => {
                             let hit = board.hit(i.point);
                             Observation::Arrival(Some((hit.label(), hit.score())))
