@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use oche_calibration::Pixel;
 use oche_calibration::detect::detect;
-use oche_calibration::{Homography, refine};
+use oche_calibration::{CameraMap, Lens, refine};
 use oche_domain::board::{BoardDimensions, BoardPoint};
 use oche_replay::{darts, open_session, png};
 use oche_vision::image::RgbImage;
@@ -24,7 +24,7 @@ const TWENTY: [u8; 3] = [255, 0, 255];
 /// of S20.
 fn overlay(
     mut image: RgbImage,
-    mapping: &Homography,
+    mapping: &CameraMap,
     refinement: &refine::Refinement,
     view: usize,
     board: &BoardDimensions,
@@ -100,6 +100,10 @@ enum Command {
         hints: Vec<(u8, (f64, f64))>,
         #[arg(long)]
         out: PathBuf,
+        /// Leave every lens distortion-free, as before the lens was modelled,
+        /// to compare the board and wire fit with and without it.
+        #[arg(long)]
+        no_lens: bool,
     },
     /// Replay a session through the live detector, using a calibration report
     /// from `calibrate`.
@@ -183,23 +187,31 @@ fn decode(session: &std::path::Path, camera: u8, seq: u64) -> Result<RgbImage> {
         .with_context(|| format!("decoding cam{camera} seq {}", frame.seq))
 }
 
-/// The measured board and each camera's homography from a `calibrate` report.
+/// The measured board and each camera's lens and homography from a
+/// `calibrate` report; reports written before the lens have none.
 fn load_calibration(
     path: &std::path::Path,
-) -> Result<(BoardDimensions, std::collections::BTreeMap<u8, Homography>)> {
+) -> Result<(BoardDimensions, std::collections::BTreeMap<u8, CameraMap>)> {
     let report: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
     let board: BoardDimensions = serde_json::from_value(report["board"].clone())
         .context("calibration report lacks a board")?;
-    let mut homographies = std::collections::BTreeMap::new();
+    let mut maps = std::collections::BTreeMap::new();
     for entry in report["cameras"]
         .as_array()
         .context("calibration report lacks cameras")?
     {
         if let (Some(camera), Some(h)) = (entry["camera"].as_u64(), entry.get("homography")) {
-            homographies.insert(camera as u8, serde_json::from_value(h.clone())?);
+            let lens = match entry.get("lens") {
+                Some(lens) => serde_json::from_value(lens.clone())?,
+                None => Lens::none(1, 1),
+            };
+            maps.insert(
+                camera as u8,
+                CameraMap::new(serde_json::from_value(h.clone())?, lens),
+            );
         }
     }
-    Ok((board, homographies))
+    Ok((board, maps))
 }
 
 fn main() -> Result<()> {
@@ -235,6 +247,7 @@ fn main() -> Result<()> {
             seq,
             hints,
             out,
+            no_lens,
         } => {
             fs::create_dir_all(&out)?;
             let nominal = BoardDimensions::wdf();
@@ -245,9 +258,11 @@ fn main() -> Result<()> {
                     Ok(detection) => {
                         let fit = &detection.fit.residuals;
                         println!(
-                            "cam{camera}: colour detection {} anchors, fit rms {:.2} mm",
+                            "cam{camera}: colour detection {} anchors, fit rms {:.2} mm, trebles vs doubles-only fit {:.2} mm, ring out of the picture {:.0}°",
                             detection.anchors.len(),
-                            fit.rms_mm
+                            fit.rms_mm,
+                            detection.treble_holdout.rms_mm,
+                            detection.out_of_frame_deg
                         );
                         detected.push((camera, image, detection));
                     }
@@ -264,7 +279,10 @@ fn main() -> Result<()> {
                 .zip(&detected)
                 .map(|(gray, (_, _, d))| (gray, d.fit.homography))
                 .collect();
-            let settings = refine::Settings::default();
+            let settings = refine::Settings {
+                fit_lens: !no_lens,
+                ..refine::Settings::default()
+            };
             let joint = refine::refine(&views, &nominal, &settings).map_err(anyhow::Error::msg)?;
             let format_radii = |radii: [f64; 6]| {
                 radii
@@ -297,8 +315,9 @@ fn main() -> Result<()> {
             let mut cameras = Vec::new();
             for (i, (camera, image, detection)) in detected.into_iter().enumerate() {
                 let fit = &joint.views[i];
+                let mapping = joint.maps[i];
                 println!(
-                    "cam{camera}: wire rms by ring {} mm ({} points); radial rms {:.2} mm ({} points)",
+                    "cam{camera}: wire rms by ring {} mm ({} points); radial rms {:.2} mm ({} points); lens k {:.4}",
                     fit.ring_rms_mm
                         .iter()
                         .map(|r| format!("{r:.2}"))
@@ -306,9 +325,9 @@ fn main() -> Result<()> {
                         .join("/"),
                     fit.ring_points.iter().sum::<usize>(),
                     fit.radial_rms_mm,
-                    fit.radial_points
+                    fit.radial_points,
+                    mapping.lens.k
                 );
-                let mapping = joint.homographies[i];
                 let path = out.join(format!("cam{camera}-overlay.png"));
                 fs::write(
                     &path,
@@ -317,9 +336,12 @@ fn main() -> Result<()> {
                 println!("  {}", path.display());
                 cameras.push(serde_json::json!({
                     "camera": camera,
-                    "homography": mapping,
+                    "homography": mapping.homography,
+                    "lens": mapping.lens,
                     "colour_homography": detection.fit.homography,
                     "colour_fit_rms_mm": detection.fit.residuals.rms_mm,
+                    "treble_holdout_rms_mm": detection.treble_holdout.rms_mm,
+                    "out_of_frame_deg": detection.out_of_frame_deg,
                     "wire_ring_rms_mm": fit.ring_rms_mm,
                     "wire_ring_points": fit.ring_points,
                     "wire_radial_rms_mm": fit.radial_rms_mm,

@@ -956,12 +956,34 @@ pub struct CameraCalibration {
     pub width: u32,
     pub height: u32,
     pub rotation: u16,
-    /// Image-to-board homography (pixels to millimetres).
+    /// Image-to-board homography, applied to pixels after `lens_k` has
+    /// undistorted them (pixels to millimetres).
     pub to_board: [[f64; 3]; 3],
     /// RMS distance of detected wire points from the fitted board, in mm.
     pub wire_rms_mm: f64,
     pub wire_points: usize,
+    /// Radial lens distortion: a pixel at radius `r` from the image centre,
+    /// over the image width, is undistorted by scaling its offset by
+    /// `1 + lens_k·r²` (`oche_calibration::Lens`). 0 for calibrations saved
+    /// before the lens was modelled.
+    #[serde(default)]
+    pub lens_k: f64,
+    /// RMS distance (mm) of the colour-band treble anchors from a fit made on
+    /// the double anchors alone; see [`MAX_TREBLE_HOLDOUT_MM`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub treble_holdout_mm: Option<f64>,
 }
+
+/// Largest accepted [`CameraCalibration::lens_k`]: undistortion then moves the
+/// middle of an image side edge by an eighth of its radius, far beyond any
+/// lens seen so far. Larger means the fit went wrong.
+pub const MAX_LENS_K: f64 = 0.5;
+
+/// A calibration is refused when the colour-band treble anchors miss a
+/// doubles-only fit by more than this RMS: the rings were then probably
+/// misidentified. The three cameras of the 2026-10-29 recording gave 1.86 to
+/// 2.25 mm (docs/discovery.md); this is over twice the worst of them.
+pub const MAX_TREBLE_HOLDOUT_MM: f64 = 5.0;
 
 impl CalibrationRecord {
     pub fn validate(&self) -> Result<(), String> {
@@ -976,9 +998,17 @@ impl CalibrationRecord {
             return Err("calibration must cover one to four cameras".into());
         }
         if self.cameras.iter().any(|c| {
-            c.to_board.iter().flatten().any(|v| !v.is_finite()) || !c.wire_rms_mm.is_finite()
+            c.to_board.iter().flatten().any(|v| !v.is_finite())
+                || !c.wire_rms_mm.is_finite()
+                || !c.lens_k.is_finite()
         }) {
             return Err("calibration contains non-finite values".into());
+        }
+        if let Some(camera) = self.cameras.iter().find(|c| c.lens_k.abs() > MAX_LENS_K) {
+            return Err(format!(
+                "camera {} lens distortion {:.3} is outside ±{MAX_LENS_K}",
+                camera.slot, camera.lens_k
+            ));
         }
         Ok(())
     }

@@ -725,8 +725,14 @@ fn print_calibration(record: &CalibrationRecord) {
     );
     for camera in &record.cameras {
         println!(
-            "Camera {}: wire fit {:.2} mm RMS over {} points",
-            camera.slot, camera.wire_rms_mm, camera.wire_points
+            "Camera {}: wire fit {:.2} mm RMS over {} points · lens k {:.3}{}",
+            camera.slot,
+            camera.wire_rms_mm,
+            camera.wire_points,
+            camera.lens_k,
+            camera
+                .treble_holdout_mm
+                .map_or(String::new(), |h| format!(" · colour fit check {h:.1} mm"))
         );
     }
 }

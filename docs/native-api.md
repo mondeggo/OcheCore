@@ -54,10 +54,19 @@ orientation for each camera: `cameras.<slot>.hint` (pixel `x,y` of the 20
 segment) or a previous calibration of that slot. Without `camera` it measures
 the board's wire radii and fits every assigned camera; with `camera` it refits
 that camera against the board already measured. It runs outside the command
-lock, rejects a camera whose wire points fit worse than 1 mm RMS, and only then
-saves the record atomically (the previous one is kept) and emits
-`calibration_updated`. Failures return 409 (not running, not streaming), 400
-(no device or hint), or 422 `calibration_failed`; nothing is changed.
+lock, rejects a camera whose double ring runs out of the picture (the message
+gives how many degrees), whose colour-band treble ring misses a doubles-only
+fit by more than 5 mm RMS, whose wire points fit worse than 1 mm RMS, or whose
+lens fit diverges, and only then saves the record atomically (the previous one
+is kept) and emits `calibration_updated`. Failures return 409 (not running, not
+streaming), 400 (no device or hint), or 422 `calibration_failed`; nothing is
+changed.
+
+Each camera in the snapshot's `calibration` has `to_board` (the homography),
+`lens_k` (radial lens distortion: a pixel's offset from the image centre is
+scaled by `1 + lens_k·r²`, `r` over the image width, before `to_board` applies;
+0 for records saved before it existed), `wire_rms_mm`, `wire_points`, and
+`treble_holdout_mm` (the colour-band check above, absent on older records).
 
 `orient_begin` and `orient_finish` record where the 20 is, once, so calibration
 can later realign without being told. With the board empty and running,

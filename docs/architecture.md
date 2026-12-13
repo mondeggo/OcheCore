@@ -93,8 +93,31 @@ and compatibility claims; it does not gate the native control foundation.
   deficiency, and points on both sides of the vanishing line; reports per-point
   residuals in millimetres for fitted and held-out anchors. The 9x9 symmetric
   eigen solve is a small in-crate Jacobi routine, so no linear-algebra dependency
-  was added. Lens distortion is not modelled yet; real residuals will show
-  whether it is needed.
+  was added.
+- **Lens (`oche-calibration::Lens`, 2026-12-13):** one radial coefficient per
+  camera: a pixel's offset from the image centre is scaled by `1 + k·r²`, with
+  `r` over the image width, before the homography (`CameraMap`). The centre is
+  fixed at the image centre, as the Autodarts 3.0 calibration also assumes; one
+  coefficient cannot locate it from the board alone. `k` is fitted in the wire
+  refinement as a ninth parameter per view, from every camera's start of 0; it
+  is estimated from the board, so no camera model is assumed. A `|k|` above
+  0.5 (an eighth of the radius at a side edge) is refused as a failed fit. On
+  synthetic renders with `k = 0.12`, leaving the lens out raised the wire RMS
+  only from 0.14 to 0.18 mm, yet mapped points were off by up to 0.47 mm
+  instead of 0.07 mm and the treble radii came out 0.7 mm too large: wire RMS
+  hardly shows distortion, the measured radii do. Without distortion the fit
+  finds `|k| < 0.01`. Not yet run on the recordings, which were not at hand;
+  `oche-replay calibrate --no-lens` compares the two fits.
+- **Calibration checks:** a double ring that runs out of the picture is
+  reported as such (`DetectError::OutOfFrame`, with its extent in degrees)
+  instead of as missing colour boundaries; rays that leave the picture where the
+  ring would continue are counted, so no tuned threshold is involved. A camera
+  is refused when its colour-band treble anchors miss a fit made on the double
+  anchors alone by more than 5 mm RMS (`MAX_TREBLE_HOLDOUT_MM`): the rings were
+  then probably mistaken for one another, and the wire fit would lock onto the
+  wrong wires. The three cameras of the 2026-10-29 recording gave 1.86 to 2.25
+  mm (see [discovery](discovery.md)). Both ideas came from comparing with the
+  Autodarts 3.0 calibration; nothing of its code is used.
 - **Line fusion (`oche-vision`):** a shaft mapped through a homography gives a
   board line through the impact, not a point. Lines from at least two distinct
   cameras are intersected by weighted least squares with a covariance ellipse.

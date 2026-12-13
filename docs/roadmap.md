@@ -26,11 +26,12 @@ event behavior is not a drop-in replacement.
 | CLI, terminal UI, browser UI, installer and manager (`ochecore.sh`) | Implemented |
 | Camera discovery and capture (V4L2, MJPEG) | Implemented on the board's three cameras |
 | Calibration from the wire grid, orientation of the 20, measured board radii | Implemented; checked on recordings, not against physical measurements |
+| Lens distortion per camera, out-of-frame and treble checks | Implemented; synthetic tests only, not yet run on the recordings |
 | Dart detection, multi-camera fusion, takeout, off-board masking | Implemented; replayed on four labelled sessions, no accuracy figures |
 | Tip points as a second scoring method, compared live against the lines | Implemented as an opt-in trial; synthetic tests only, not yet replayed |
 | Corrections with saved evidence for analysis | Implemented |
 | Autodarts local board state (`/api/state`, `/api/events`) | Implemented from one captured session; contract-tested, not yet run with an unchanged client |
-| Lens correction, one-camera scoring, measured performance budgets | Not started |
+| One-camera scoring, measured performance budgets | Not started |
 
 Scoring needs at least two calibrated cameras (decided 2026-11-02): one camera
 sees a dart only as a line along its shaft, so setup asks for two to four.
@@ -103,8 +104,10 @@ protocol discovery.
 
 ### Calibration (M2 remainder)
 
-- [ ] Lens correction per camera, if recordings show straight-line errors that
-  matter.
+- [ ] Run the lens model on the recordings (`oche-replay calibrate` with and
+  without `--no-lens`): compare the fitted `k`, the measured radii and the dart
+  results, and keep it only if it does not make them worse. Implemented
+  2026-12-13, synthetic tests only so far.
 - [ ] Independent holdout points across the board, checked against an agreed
   calibration error budget.
 

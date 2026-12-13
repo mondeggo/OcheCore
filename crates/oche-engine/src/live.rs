@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use oche_calibration::detect::detect;
-use oche_calibration::{Homography, Pixel, refine};
+use oche_calibration::detect::{DetectError, detect};
+use oche_calibration::{CameraMap, Homography, Lens, Pixel, refine};
 use oche_capture::{Camera, CameraSpec};
 use oche_domain::board::{BoardDimensions, BoardPoint};
 use oche_domain::*;
@@ -377,15 +377,29 @@ impl Pipeline {
                 )
             })?;
             let detection = detect(&image, hint, &BoardDimensions::wdf()).map_err(|e| {
+                let advice = match e {
+                    DetectError::OutOfFrame { .. } => "",
+                    _ => "; make sure the board is empty and lit",
+                };
                 error(
                     "calibration_failed",
-                    format!(
-                        "camera {}: {e}; make sure the board is empty and lit",
-                        camera.slot
-                    ),
+                    format!("camera {}: {e}{advice}", camera.slot),
                 )
             })?;
-            views.push((camera, image.luma(), detection.fit.homography));
+            // Trebles far off a fit made on the doubles alone mean the rings
+            // were mistaken for one another; the wire fit would then lock on
+            // to the wrong wires.
+            let holdout = detection.treble_holdout.rms_mm;
+            if holdout.is_nan() || holdout > MAX_TREBLE_HOLDOUT_MM {
+                return Err(error(
+                    "calibration_failed",
+                    format!(
+                        "camera {}: the treble ring does not match the double ring ({holdout:.1} mm RMS, at most {MAX_TREBLE_HOLDOUT_MM} accepted); check the hint, and that nothing on or around the board is red or green. No calibration was changed",
+                        camera.slot
+                    ),
+                ));
+            }
+            views.push((camera, image.luma(), detection.fit.homography, holdout));
         }
 
         let mut settings = refine::Settings::default();
@@ -397,11 +411,11 @@ impl Pipeline {
             }
             _ => BoardDimensions::wdf(),
         };
-        let inputs: Vec<_> = views.iter().map(|(_, gray, h)| (gray, *h)).collect();
+        let inputs: Vec<_> = views.iter().map(|(_, gray, h, _)| (gray, *h)).collect();
         let result = refine::refine(&inputs, &start, &settings)
             .map_err(|e| error("calibration_failed", e))?;
         let mut cameras = Vec::new();
-        for (i, (camera, _, _)) in views.iter().enumerate() {
+        for (i, (camera, _, _, holdout)) in views.iter().enumerate() {
             let fit = &result.views[i];
             let points = fit.ring_points.iter().sum::<usize>() + fit.radial_points;
             if fit.rms_mm.is_nan() || fit.rms_mm > MAX_WIRE_RMS_MM || points < MIN_WIRE_POINTS {
@@ -419,9 +433,11 @@ impl Pipeline {
                 width: camera.width,
                 height: camera.height,
                 rotation: camera.rotation,
-                to_board: result.homographies[i].matrix(),
+                to_board: result.maps[i].homography.matrix(),
                 wire_rms_mm: fit.rms_mm,
                 wire_points: points,
+                lens_k: result.maps[i].lens.k,
+                treble_holdout_mm: Some(*holdout),
             });
         }
         // Keep other cameras' calibrations that still match their settings.
@@ -471,8 +487,18 @@ fn hint_for(camera: &CameraConfig, previous: Option<&CalibrationRecord>) -> Opti
     if let Some([x, y]) = camera.hint {
         return Some(Pixel::new(x, y));
     }
-    let matrix = previous?.for_camera(camera)?.to_board;
-    Homography::from_matrix(matrix)?.to_image(BoardPoint::new(0.0, 140.0))
+    camera_map(previous?.for_camera(camera)?)?.to_image(BoardPoint::new(0.0, 140.0))
+}
+
+/// A camera's stored lens and homography.
+fn camera_map(calibration: &CameraCalibration) -> Option<CameraMap> {
+    Some(CameraMap::new(
+        Homography::from_matrix(calibration.to_board)?,
+        Lens {
+            k: calibration.lens_k,
+            ..Lens::none(calibration.width, calibration.height)
+        },
+    ))
 }
 
 /// Keep this many arrivals' images.
@@ -700,8 +726,8 @@ fn plan_for(engine: &Engine) -> (Option<Plan>, BoardDimensions, Mappers, Vec<u8>
         .map(|c| {
             let mapper = calibration
                 .and_then(|record| record.for_camera(c))
-                .and_then(|cal| Homography::from_matrix(cal.to_board))
-                .map(|h| Box::new(h) as Box<dyn LineMapper>);
+                .and_then(camera_map)
+                .map(|map| Box::new(map) as Box<dyn LineMapper>);
             (c.slot, mapper)
         })
         .collect();

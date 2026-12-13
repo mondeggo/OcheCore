@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use oche_calibration::Homography;
+use oche_calibration::CameraMap;
 use oche_domain::board::{BoardDimensions, BoardPoint};
 use oche_vision::image::RgbImage;
 use oche_vision::live::{CameraChange, Detector, Event, LineMapper, Settings};
@@ -21,7 +21,7 @@ use crate::CameraRecording;
 /// occupancy is checked on it, as the daemon does.
 pub fn analyse(
     cameras: &[CameraRecording],
-    calibration: &BTreeMap<u8, Homography>,
+    calibration: &BTreeMap<u8, CameraMap>,
     analysis_hz: u32,
     settings: Settings,
     board: Option<BoardDimensions>,
@@ -72,7 +72,7 @@ pub fn analyse(
 /// the fitted shaft line in cyan, and the fused impact (if any) in magenta.
 pub fn overlay(
     change: &CameraChange,
-    homography: Option<&Homography>,
+    homography: Option<&CameraMap>,
     impact: Option<BoardPoint>,
 ) -> Option<RgbImage> {
     let (mask, gray) = change.detail.as_ref()?;

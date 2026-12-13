@@ -13,11 +13,17 @@
 //! One radius stays fixed to set the scale (by default the double's outer wire,
 //! nominally 170 mm); the others are measured. Finding wires and fitting
 //! alternate until the solution settles.
+//!
+//! Each camera's lens is fitted as well ([`Lens`], one radial coefficient):
+//! radial wires are straight and rings are circles on the board, so a lens
+//! that bends them shows in the residuals no homography can remove.
 
 use oche_domain::board::{BoardDimensions, BoardPoint};
 use oche_vision::mask::GrayImage;
 
-use crate::{Homography, Matrix3, Pixel, apply, dehomogenize, invert, multiply};
+use crate::{
+    CameraMap, Homography, Lens, MAX_LENS_K, Matrix3, Pixel, apply, dehomogenize, invert, multiply,
+};
 
 /// Ring boundary order used throughout: inner bull, outer bull, treble inner,
 /// treble outer, double inner, double outer.
@@ -45,6 +51,9 @@ pub struct Settings {
     /// Measure the ring radii; when false they stay at the starting board,
     /// for recalibrating one camera against an already measured board.
     pub fit_radii: bool,
+    /// Fit each camera's lens distortion; when false every lens stays
+    /// distortion-free, as before the lens was modelled.
+    pub fit_lens: bool,
     pub rounds: usize,
 }
 
@@ -58,6 +67,7 @@ impl Default for Settings {
             radial_clearance_deg: 2.0,
             fixed_ring: 5,
             fit_radii: true,
+            fit_lens: true,
             rounds: 4,
         }
     }
@@ -91,7 +101,8 @@ pub struct ViewFit {
 pub struct Refinement {
     /// Measured wire-centre radii, scaled so the fixed ring keeps its value.
     pub board: BoardDimensions,
-    pub homographies: Vec<Homography>,
+    /// Each view's lens and homography.
+    pub maps: Vec<CameraMap>,
     pub views: Vec<ViewFit>,
     /// Wire points used in the final fit.
     pub points: Vec<WirePoint>,
@@ -163,7 +174,7 @@ fn ridge(profile: &[f64], min_contrast: f64) -> Option<f64> {
 pub fn find_wires(
     view: usize,
     image: &GrayImage,
-    mapping: &Homography,
+    mapping: &CameraMap,
     radii: [f64; 6],
     settings: &Settings,
 ) -> Vec<WirePoint> {
@@ -282,24 +293,52 @@ impl ViewModel {
     }
 }
 
-/// Parameters: 8 per view, then one per free ring.
+/// Parameters: per view 8 homography entries and, when fitted, the lens's
+/// `k`; then one per free ring.
 struct Problem<'a> {
     views: Vec<ViewModel>,
+    /// Each view's lens; its `k` is a parameter when `fit_lens`.
+    lenses: Vec<Lens>,
+    fit_lens: bool,
     points: &'a [WirePoint],
     free: Vec<usize>,
     radii: [f64; 6],
 }
 
 impl Problem<'_> {
+    fn per_view(&self) -> usize {
+        8 + usize::from(self.fit_lens)
+    }
+
+    fn matrix(&self, params: &[f64], view: usize) -> Matrix3 {
+        let at = view * self.per_view();
+        self.views[view].matrix(&params[at..at + 8])
+    }
+
+    fn lens(&self, params: &[f64], view: usize) -> Lens {
+        let mut lens = self.lenses[view];
+        if self.fit_lens {
+            lens.k = params[view * self.per_view() + 8];
+        }
+        lens
+    }
+
     fn radius(&self, params: &[f64], ring: usize) -> f64 {
         match self.free.iter().position(|&r| r == ring) {
-            Some(i) => params[self.views.len() * 8 + i],
+            Some(i) => params[self.views.len() * self.per_view() + i],
             None => self.radii[ring],
         }
     }
 
-    fn residual(&self, params: &[f64], point: &WirePoint, matrix: &Matrix3) -> Option<f64> {
-        let (x, y) = dehomogenize(apply(matrix, point.pixel.x, point.pixel.y))?;
+    fn residual(
+        &self,
+        params: &[f64],
+        point: &WirePoint,
+        matrix: &Matrix3,
+        lens: &Lens,
+    ) -> Option<f64> {
+        let pixel = lens.undistort(point.pixel);
+        let (x, y) = dehomogenize(apply(matrix, pixel.x, pixel.y))?;
         Some(match point.wire {
             Wire::Ring(ring) => x.hypot(y) - self.radius(params, ring),
             Wire::Radial(k) => {
@@ -309,33 +348,49 @@ impl Problem<'_> {
         })
     }
 
+    /// Each view's matrix and lens at `params`.
+    fn maps(&self, params: &[f64]) -> (Vec<Matrix3>, Vec<Lens>) {
+        (0..self.views.len())
+            .map(|v| (self.matrix(params, v), self.lens(params, v)))
+            .unzip()
+    }
+
     /// Residuals and the sparse gradient of each with respect to its parameters.
     fn linearize(&self, params: &[f64], use_point: &[bool]) -> (f64, Vec<Vec<f64>>, Vec<f64>) {
         let n = params.len();
+        let per_view = self.per_view();
         let mut normal = vec![vec![0.0; n]; n];
         let mut gradient = vec![0.0; n];
         let mut cost = 0.0;
-        let matrices: Vec<Matrix3> = (0..self.views.len())
-            .map(|v| self.views[v].matrix(&params[v * 8..v * 8 + 8]))
-            .collect();
+        let (matrices, lenses) = self.maps(params);
         for (point, _) in self.points.iter().zip(use_point).filter(|(_, u)| **u) {
-            let Some(r) = self.residual(params, point, &matrices[point.view]) else {
+            let view = point.view;
+            let Some(r) = self.residual(params, point, &matrices[view], &lenses[view]) else {
                 continue;
             };
-            let mut indices: Vec<usize> = (point.view * 8..point.view * 8 + 8).collect();
+            let mut indices: Vec<usize> = (view * per_view..view * per_view + per_view).collect();
             if let Wire::Ring(ring) = point.wire
                 && let Some(i) = self.free.iter().position(|&f| f == ring)
             {
-                indices.push(self.views.len() * 8 + i);
+                indices.push(self.views.len() * per_view + i);
             }
             let mut derivatives = Vec::with_capacity(indices.len());
             for &i in &indices {
-                let step = if i < self.views.len() * 8 { 1e-7 } else { 1e-5 };
+                let step = if i < self.views.len() * per_view {
+                    1e-7
+                } else {
+                    1e-5
+                };
                 let mut shifted = params.to_vec();
                 shifted[i] += step;
-                let matrix =
-                    self.views[point.view].matrix(&shifted[point.view * 8..point.view * 8 + 8]);
-                let r2 = self.residual(&shifted, point, &matrix).unwrap_or(r);
+                let r2 = self
+                    .residual(
+                        &shifted,
+                        point,
+                        &self.matrix(&shifted, view),
+                        &self.lens(&shifted, view),
+                    )
+                    .unwrap_or(r);
                 derivatives.push((r2 - r) / step);
             }
             for (a, &i) in indices.iter().enumerate() {
@@ -350,14 +405,12 @@ impl Problem<'_> {
     }
 
     fn cost(&self, params: &[f64], use_point: &[bool]) -> f64 {
-        let matrices: Vec<Matrix3> = (0..self.views.len())
-            .map(|v| self.views[v].matrix(&params[v * 8..v * 8 + 8]))
-            .collect();
+        let (matrices, lenses) = self.maps(params);
         self.points
             .iter()
             .zip(use_point)
             .filter(|(_, u)| **u)
-            .filter_map(|(p, _)| self.residual(params, p, &matrices[p.view]))
+            .filter_map(|(p, _)| self.residual(params, p, &matrices[p.view], &lenses[p.view]))
             .map(|r| r * r)
             .sum()
     }
@@ -444,7 +497,10 @@ pub fn refine(
         return Err("no views to refine".into());
     }
     let mut radii = start.radii();
-    let mut mappings: Vec<Homography> = views.iter().map(|(_, h)| *h).collect();
+    let mut mappings: Vec<CameraMap> = views
+        .iter()
+        .map(|(image, h)| CameraMap::new(*h, Lens::none(image.width as u32, image.height as u32)))
+        .collect();
     let free: Vec<usize> = (0..6)
         .filter(|&r| settings.fit_radii && r != settings.fixed_ring)
         .collect();
@@ -459,28 +515,34 @@ pub fn refine(
             .collect();
         let models: Vec<ViewModel> = mappings
             .iter()
-            .map(ViewModel::new)
+            .map(|m| ViewModel::new(&m.homography))
             .collect::<Option<_>>()
             .ok_or("a view does not map the board centre")?;
         let problem = Problem {
             views: models,
+            lenses: mappings.iter().map(|m| m.lens).collect(),
+            fit_lens: settings.fit_lens,
             points: &points,
             free: free.clone(),
             radii,
         };
-        let mut params = vec![0.0; views.len() * 8];
+        let mut params = Vec::with_capacity(views.len() * problem.per_view() + free.len());
+        for mapping in &mappings {
+            params.extend([0.0; 8]);
+            if settings.fit_lens {
+                params.push(mapping.lens.k);
+            }
+        }
         params.extend(free.iter().map(|&r| radii[r]));
         use_point = vec![true; points.len()];
         params = problem.solve(params, &use_point);
         // Drop outliers (darts, glare, misdetected ridges) and solve again.
-        let matrices: Vec<Matrix3> = (0..views.len())
-            .map(|v| problem.views[v].matrix(&params[v * 8..v * 8 + 8]))
-            .collect();
+        let (matrices, lenses) = problem.maps(&params);
         let residuals: Vec<f64> = points
             .iter()
             .map(|p| {
                 problem
-                    .residual(&params, p, &matrices[p.view])
+                    .residual(&params, p, &matrices[p.view], &lenses[p.view])
                     .unwrap_or(f64::INFINITY)
             })
             .collect();
@@ -489,8 +551,18 @@ pub fn refine(
         params = problem.solve(params, &use_point);
 
         for (v, mapping) in mappings.iter_mut().enumerate() {
-            *mapping = Homography::from_matrix(problem.views[v].matrix(&params[v * 8..v * 8 + 8]))
-                .ok_or("refined mapping is singular")?;
+            let lens = problem.lens(&params, v);
+            if !(lens.k.is_finite() && lens.k.abs() <= MAX_LENS_K) {
+                return Err(format!(
+                    "view {v}: the lens fit diverged (k = {:.3}); check focus and that the whole board is in view",
+                    lens.k
+                ));
+            }
+            *mapping = CameraMap::new(
+                Homography::from_matrix(problem.matrix(&params, v))
+                    .ok_or("refined mapping is singular")?,
+                lens,
+            );
         }
         for &r in &free {
             radii[r] = problem.radius(&params, r);
@@ -545,7 +617,7 @@ pub fn refine(
         .collect();
     Ok(Refinement {
         board,
-        homographies: mappings,
+        maps: mappings,
         views: view_fits,
         points: used,
     })
@@ -557,9 +629,9 @@ mod tests {
     use crate::Correspondence;
 
     /// Renders a grey board with 1.2 mm bright wires at `true_radii`, 2×2
-    /// supersampled, seen through `image_to_board`.
+    /// supersampled, seen through `image_to_board` (lens included).
     fn render(
-        image_to_board: &Homography,
+        image_to_board: &CameraMap,
         true_radii: [f64; 6],
         width: usize,
         height: usize,
@@ -647,7 +719,8 @@ mod tests {
             ((710.0, 165.0), (127.0, 127.0)),
         ]);
         let true_radii = [6.0, 16.3, 98.6, 106.6, 161.5, 170.0];
-        let image = render(&truth, true_radii, 900, 760);
+        let camera = CameraMap::new(truth, Lens::none(900, 760));
+        let image = render(&camera, true_radii, 900, 760);
         // Start 1.5 px off and from the nominal WDF radii.
         let rough = Homography::from_matrix(multiply(
             &truth.matrix(),
@@ -667,12 +740,93 @@ mod tests {
             );
         }
         let probe = Pixel::new(600.0, 300.0);
-        let error = result.homographies[0]
+        let error = result.maps[0]
             .to_board(probe)
             .unwrap()
             .distance(truth.to_board(probe).unwrap());
         assert!(error < 0.15, "{error}");
         assert!(result.views[0].radial_points > 100);
+        // A distortion-free lens is found to be one.
+        assert!(
+            result.maps[0].lens.k.abs() < 0.01,
+            "{:?}",
+            result.maps[0].lens
+        );
+    }
+
+    /// An oblique view whose board centre is off the image centre, as a
+    /// camera beside the board sees it, about 2 px/mm.
+    fn oblique() -> Homography {
+        mapping(&[
+            ((560.0, 330.0), (0.0, 0.0)),
+            ((880.0, 345.0), (180.0, 0.0)),
+            ((550.0, 60.0), (0.0, 180.0)),
+            ((230.0, 320.0), (-180.0, 0.0)),
+            ((570.0, 620.0), (0.0, -180.0)),
+            ((800.0, 130.0), (127.0, 127.0)),
+        ])
+    }
+
+    #[test]
+    fn a_distorted_lens_is_measured_and_corrected() {
+        let truth = CameraMap::new(
+            oblique(),
+            Lens {
+                k: 0.12,
+                ..Lens::none(960, 720)
+            },
+        );
+        let true_radii = [6.35, 15.9, 97.4, 107.0, 160.4, 170.0];
+        let image = render(&truth, true_radii, 960, 720);
+        let settings = Settings::default();
+        let probes = [
+            Pixel::new(560.0, 330.0),
+            Pixel::new(820.0, 200.0),
+            Pixel::new(300.0, 450.0),
+            Pixel::new(560.0, 90.0),
+        ];
+        let worst = |result: &Refinement| {
+            probes
+                .iter()
+                .map(|p| {
+                    result.maps[0]
+                        .to_board(*p)
+                        .unwrap()
+                        .distance(truth.to_board(*p).unwrap())
+                })
+                .fold(0.0, f64::max)
+        };
+        // Started from the lens-free mapping, as colour detection gives it.
+        let fitted = refine(&[(&image, oblique())], &BoardDimensions::wdf(), &settings).unwrap();
+        let k = fitted.maps[0].lens.k;
+        assert!((k - 0.12).abs() < 0.02, "k = {k}");
+        assert!(worst(&fitted) < 0.3, "{}", worst(&fitted));
+        let without = refine(
+            &[(&image, oblique())],
+            &BoardDimensions::wdf(),
+            &Settings {
+                fit_lens: false,
+                ..settings
+            },
+        )
+        .unwrap();
+        assert_eq!(without.maps[0].lens.k, 0.0);
+        // Without the lens the wire RMS barely shows it (0.18 against 0.14 mm
+        // when written), while the mapping is off several times more and the
+        // measured rings absorb the rest.
+        assert!(without.views[0].rms_mm > fitted.views[0].rms_mm);
+        assert!(worst(&without) > 3.0 * worst(&fitted));
+        let radius_error = |result: &Refinement| {
+            result
+                .board
+                .radii()
+                .iter()
+                .zip(true_radii)
+                .map(|(measured, expected)| (measured - expected).abs())
+                .fold(0.0, f64::max)
+        };
+        assert!(radius_error(&fitted) < 0.1, "{:?}", fitted.board);
+        assert!(radius_error(&without) > 0.5, "{:?}", without.board);
     }
 
     #[test]

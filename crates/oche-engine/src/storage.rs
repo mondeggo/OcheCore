@@ -306,8 +306,28 @@ mod tests {
                 to_board: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
                 wire_rms_mm: 0.25,
                 wire_points: 2000,
+                lens_k: 0.04,
+                treble_holdout_mm: Some(1.9),
             }],
         }
+    }
+
+    #[test]
+    fn calibrations_saved_before_the_lens_load_without_distortion() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::acquire(&dir.path().join("board.toml")).unwrap();
+        let mut json = serde_json::to_value(record(1)).unwrap();
+        let camera = json["cameras"][0].as_object_mut().unwrap();
+        camera.remove("lens_k");
+        camera.remove("treble_holdout_mm");
+        fs::write(store.calibration_path(), json.to_string()).unwrap();
+        let loaded = store.load_calibration().unwrap().unwrap();
+        assert_eq!(loaded.cameras[0].lens_k, 0.0);
+        assert_eq!(loaded.cameras[0].treble_holdout_mm, None);
+        // A lens beyond the accepted range is refused.
+        let mut wild = record(2);
+        wild.cameras[0].lens_k = 0.9;
+        assert!(store.save_calibration(&wild).is_err());
     }
 
     #[test]

@@ -2,8 +2,9 @@
 //!
 //! A [`Homography`] maps undistorted image coordinates onto board millimetres
 //! (see [`oche_domain::board`]). It is fitted from anchor correspondences with the
-//! normalized direct linear transform. Lens distortion is not modelled yet: fit
-//! residuals on real frames include it and must be checked before trusting a fit.
+//! normalized direct linear transform. A [`CameraMap`] adds the camera's
+//! [`Lens`], one radial distortion coefficient estimated from the board's wires
+//! by [`refine`], and is what maps a camera's real pixels.
 
 pub mod detect;
 pub mod refine;
@@ -66,6 +67,124 @@ pub struct Homography {
 impl oche_vision::live::LineMapper for Homography {
     fn line_to_board(&self, a: (f64, f64), b: (f64, f64)) -> Option<BoardLine> {
         Homography::line_to_board(self, Pixel::new(a.0, a.1), Pixel::new(b.0, b.1))
+    }
+
+    fn pixel_to_board(&self, pixel: (f64, f64)) -> Option<(f64, f64)> {
+        self.to_board_facing(Pixel::new(pixel.0, pixel.1))
+            .map(|point| (point.x, point.y))
+    }
+}
+
+pub use oche_domain::MAX_LENS_K;
+
+/// One-coefficient radial lens model. A pixel at normalized radius `r` from
+/// the image centre (radius over the image width) is undistorted by scaling
+/// its offset by `1 + k·r²`: barrel distortion, which squeezes the image edges,
+/// has `k > 0`. The centre is fixed at the image centre, as Autodarts' own
+/// calibration also assumes; with one coefficient the board alone cannot
+/// locate it reliably.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Lens {
+    pub k: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Lens {
+    /// No distortion, for a frame of this size.
+    pub fn none(width: u32, height: u32) -> Self {
+        Self {
+            k: 0.0,
+            width,
+            height,
+        }
+    }
+
+    fn centre(&self) -> (f64, f64) {
+        (
+            (f64::from(self.width) - 1.0) / 2.0,
+            (f64::from(self.height) - 1.0) / 2.0,
+        )
+    }
+
+    /// `k` per squared pixel.
+    fn per_pixel(&self) -> f64 {
+        self.k / f64::from(self.width.max(1)).powi(2)
+    }
+
+    /// Where a captured pixel would be through a distortion-free lens.
+    pub fn undistort(&self, pixel: Pixel) -> Pixel {
+        let (cx, cy) = self.centre();
+        let (dx, dy) = (pixel.x - cx, pixel.y - cy);
+        let scale = 1.0 + self.per_pixel() * (dx * dx + dy * dy);
+        Pixel::new(cx + dx * scale, cy + dy * scale)
+    }
+
+    /// Where the lens puts a distortion-free pixel; `None` beyond the radius
+    /// where the model stops being one-to-one.
+    pub fn distort(&self, pixel: Pixel) -> Option<Pixel> {
+        let (cx, cy) = self.centre();
+        let (dx, dy) = (pixel.x - cx, pixel.y - cy);
+        let target = dx.hypot(dy);
+        let a = self.per_pixel();
+        if a == 0.0 || target == 0.0 {
+            return Some(pixel);
+        }
+        // Newton on r·(1 + a·r²) = target, from r = target.
+        let mut r = target;
+        for _ in 0..20 {
+            let slope = 1.0 + 3.0 * a * r * r;
+            if slope <= 0.0 {
+                return None;
+            }
+            let step = (r * (1.0 + a * r * r) - target) / slope;
+            r -= step;
+            if step.abs() < 1e-9 {
+                break;
+            }
+        }
+        (r.is_finite() && r > 0.0 && 1.0 + 3.0 * a * r * r > 0.0)
+            .then(|| Pixel::new(cx + dx * r / target, cy + dy * r / target))
+    }
+}
+
+/// A camera's real pixels to the board plane: its lens, then its homography.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CameraMap {
+    pub homography: Homography,
+    pub lens: Lens,
+}
+
+impl CameraMap {
+    pub fn new(homography: Homography, lens: Lens) -> Self {
+        Self { homography, lens }
+    }
+
+    pub fn to_board(&self, pixel: Pixel) -> Option<BoardPoint> {
+        self.homography.to_board(self.lens.undistort(pixel))
+    }
+
+    /// See [`Homography::to_board_facing`].
+    pub fn to_board_facing(&self, pixel: Pixel) -> Option<BoardPoint> {
+        self.homography.to_board_facing(self.lens.undistort(pixel))
+    }
+
+    pub fn to_image(&self, point: BoardPoint) -> Option<Pixel> {
+        self.lens.distort(self.homography.to_image(point)?)
+    }
+
+    /// See [`Homography::line_to_board`]. A straight board line is slightly
+    /// curved in a distorted image; between two nearby pixels the chord is
+    /// what is mapped.
+    pub fn line_to_board(&self, a: Pixel, b: Pixel) -> Option<BoardLine> {
+        self.homography
+            .line_to_board(self.lens.undistort(a), self.lens.undistort(b))
+    }
+}
+
+impl oche_vision::live::LineMapper for CameraMap {
+    fn line_to_board(&self, a: (f64, f64), b: (f64, f64)) -> Option<BoardLine> {
+        CameraMap::line_to_board(self, Pixel::new(a.0, a.1), Pixel::new(b.0, b.1))
     }
 
     fn pixel_to_board(&self, pixel: (f64, f64)) -> Option<(f64, f64)> {
@@ -361,6 +480,55 @@ fn symmetric_eigen<const N: usize>(mut a: [[f64; N]; N]) -> ([f64; N], [[f64; N]
 mod tests {
     use super::*;
     use oche_domain::board::BoardDimensions;
+
+    #[test]
+    fn a_lens_distorts_and_undistorts_the_same_pixel() {
+        let none = Lens::none(1280, 720);
+        let corner = Pixel::new(5.0, 3.0);
+        assert_eq!(none.undistort(corner), corner);
+        assert_eq!(none.distort(corner), Some(corner));
+        for k in [0.12, -0.12, MAX_LENS_K, -MAX_LENS_K] {
+            let lens = Lens {
+                k,
+                ..Lens::none(1280, 720)
+            };
+            for pixel in [corner, Pixel::new(640.0, 360.0), Pixel::new(1100.0, 80.0)] {
+                let back = lens.distort(lens.undistort(pixel)).unwrap();
+                assert!((back.x - pixel.x).abs() < 1e-6 && (back.y - pixel.y).abs() < 1e-6);
+            }
+        }
+        // Barrel distortion squeezes the edges, so undistorting pushes them out.
+        let barrel = Lens {
+            k: 0.1,
+            ..Lens::none(1280, 720)
+        };
+        // At the side edge r = 0.5: 640 px × 0.1 × 0.25 = 16 px further out.
+        let edge = barrel.undistort(Pixel::new(1279.5, 359.5));
+        assert!((edge.x - (1279.5 + 16.0)).abs() < 1e-9, "{edge:?}");
+        assert_eq!(
+            barrel.undistort(Pixel::new(639.5, 359.5)),
+            Pixel::new(639.5, 359.5)
+        );
+    }
+
+    #[test]
+    fn a_camera_map_undoes_its_lens_for_points_and_dart_lines() {
+        let map = CameraMap::new(
+            Homography::fit(&anchors()).unwrap().homography,
+            Lens {
+                k: 0.15,
+                ..Lens::none(1280, 720)
+            },
+        );
+        let (impact, other) = (BoardPoint::new(30.0, 100.0), BoardPoint::new(60.0, 160.0));
+        let (a, b) = (map.to_image(impact).unwrap(), map.to_image(other).unwrap());
+        assert!(map.to_board(a).unwrap().distance(impact) < 1e-6);
+        let line = map.line_to_board(a, b).unwrap();
+        assert!(line.distance(impact).abs() < 1e-6 && line.distance(other).abs() < 1e-6);
+        // The homography alone, on the same pixel, misses.
+        let plain = map.homography.to_board(a).unwrap();
+        assert!(plain.distance(impact) > 0.1, "{plain:?}");
+    }
 
     #[test]
     fn pixels_beyond_the_board_planes_horizon_have_no_board_point() {

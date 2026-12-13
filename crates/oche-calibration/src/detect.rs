@@ -64,12 +64,23 @@ pub struct Detection {
     pub fit: Fit,
     /// Treble anchors checked against a fit made from double anchors only.
     pub treble_holdout: Residuals,
+    /// How much of the double ring, in degrees around the bull, runs out of
+    /// the picture (see [`out_of_frame_degrees`]).
+    pub out_of_frame_deg: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DetectError {
     RingsNotFound(&'static str),
-    Boundaries { ring: &'static str, found: usize },
+    Boundaries {
+        ring: &'static str,
+        found: usize,
+    },
+    /// The double ring runs out of the picture over this many degrees, which
+    /// is why its colour boundaries could not all be found.
+    OutOfFrame {
+        degrees: f64,
+    },
     HintNotNearRing,
     Fit(FitError),
 }
@@ -84,6 +95,10 @@ impl std::fmt::Display for DetectError {
                     "found {found} colour boundaries on the {ring} ring, expected 20"
                 )
             }
+            Self::OutOfFrame { degrees } => write!(
+                f,
+                "the double ring runs out of the picture over about {degrees:.0}° of its circle; aim the camera so the whole board is in view"
+            ),
             Self::HintNotNearRing => f.write_str("no red double segment near the 20 hint"),
             Self::Fit(error) => write!(f, "fit failed: {error}"),
         }
@@ -108,7 +123,13 @@ pub fn detect(
     let mut result = None;
     for _ in 0..ITERATIONS {
         let rays = cast(image, &colours, &components, centre, double, treble);
-        let anchors = anchors_from_rays(&rays, centre, hint_20, board)?;
+        let out_of_frame = out_of_frame_degrees(&rays);
+        let anchors = anchors_from_rays(&rays, centre, hint_20, board).map_err(|e| match e {
+            DetectError::Boundaries { .. } if out_of_frame > 0.0 => DetectError::OutOfFrame {
+                degrees: out_of_frame,
+            },
+            e => e,
+        })?;
         let points: Vec<_> = anchors.iter().map(|a| a.correspondence).collect();
         let fit = Homography::fit(&points).map_err(DetectError::Fit)?;
         let next = fit
@@ -116,13 +137,13 @@ pub fn detect(
             .to_image(BoardPoint::new(0.0, 0.0))
             .ok_or(DetectError::Fit(FitError::Degenerate))?;
         let moved = (next.x - centre.x).hypot(next.y - centre.y);
-        result = Some((anchors, fit));
+        result = Some((anchors, fit, out_of_frame));
         centre = next;
         if moved < 0.05 {
             break;
         }
     }
-    let (anchors, fit) = result.expect("at least one iteration");
+    let (anchors, fit, out_of_frame_deg) = result.expect("at least one iteration");
     let doubles: Vec<_> = anchors
         .iter()
         .filter(|a| a.name.starts_with("double"))
@@ -142,6 +163,7 @@ pub fn detect(
         anchors,
         fit,
         treble_holdout,
+        out_of_frame_deg,
     })
 }
 
@@ -208,6 +230,46 @@ struct Ray {
     angle: f64,
     double: Option<Band>,
     treble: Option<Band>,
+    /// Distance at which the ray leaves the picture.
+    exit: f64,
+}
+
+/// A ray is cut when it leaves the picture within this distance (px) of
+/// where the double ring ends along it.
+const CUT_MARGIN: f64 = 2.0;
+
+/// Degrees of the double ring that run out of the picture: rays whose band
+/// reaches the picture's edge, or that leave the picture before the ring
+/// would end, judged from the nearest rays on either side that saw it. A ring
+/// fully in view gives 0, so no tuned threshold is involved.
+fn out_of_frame_degrees(rays: &[Ray]) -> f64 {
+    let n = rays.len();
+    let outer: Vec<Option<f64>> = rays.iter().map(|r| r.double.map(|b| b.outer)).collect();
+    if outer.iter().all(Option::is_none) {
+        return 0.0;
+    }
+    let nearest = |i: usize, step: isize| {
+        (1..n).find_map(|d| {
+            let j = (i as isize + step * d as isize).rem_euclid(n as isize) as usize;
+            outer[j].map(|o| (d as f64, o))
+        })
+    };
+    let cut = (0..n)
+        .filter(|&i| {
+            let ends = match outer[i] {
+                Some(o) => o,
+                None => {
+                    let (Some((da, a)), Some((db, b))) = (nearest(i, -1), nearest(i, 1)) else {
+                        return false;
+                    };
+                    // Where the ring would end here, between its neighbours.
+                    a + (b - a) * da / (da + db)
+                }
+            };
+            rays[i].exit <= ends + CUT_MARGIN
+        })
+        .count();
+    cut as f64 * 360.0 / n as f64
 }
 
 fn cast(
@@ -260,6 +322,7 @@ fn cast(
                 angle,
                 double: finish(bands[0].1),
                 treble: finish(bands[1].1),
+                exit: s,
             }
         })
         .collect()
@@ -413,6 +476,7 @@ fn anchors_from_rays(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::multiply;
     use oche_domain::board::Ring;
 
     /// Renders a synthetic board through a perspective mapping, colouring only
@@ -494,6 +558,33 @@ mod tests {
             .to_board(mapping.to_image(BoardPoint::new(0.0, 140.0)).unwrap())
             .unwrap();
         assert_eq!(BoardDimensions::wdf().hit(twenty).label(), "S20");
+    }
+
+    #[test]
+    fn a_board_partly_out_of_the_picture_is_reported_as_such() {
+        let mapping = camera();
+        let whole = detect(
+            &render(&mapping, 0.0),
+            mapping.to_image(BoardPoint::new(0.0, 190.0)).unwrap(),
+            &BoardDimensions::wdf(),
+        )
+        .unwrap();
+        assert_eq!(whole.out_of_frame_deg, 0.0);
+        // The same view moved 170 px to the right: the double ring (about
+        // 190 px from the bull) runs past the 640 px picture over some 75°,
+        // while the treble ring (about 120 px) stays in view.
+        let shifted = Homography::from_matrix(multiply(
+            &mapping.matrix(),
+            &[[1.0, 0.0, -170.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        ))
+        .unwrap();
+        let hint = shifted.to_image(BoardPoint::new(0.0, 190.0)).unwrap();
+        match detect(&render(&shifted, 0.0), hint, &BoardDimensions::wdf()) {
+            Err(DetectError::OutOfFrame { degrees }) => {
+                assert!(degrees > 30.0 && degrees < 180.0, "{degrees}");
+            }
+            other => panic!("expected OutOfFrame, got {other:?}"),
+        }
     }
 
     #[test]

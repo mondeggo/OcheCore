@@ -863,7 +863,10 @@ fn camera_summary(s: &Snapshot, index: usize) -> String {
         .as_ref()
         .and_then(|r| r.for_camera(camera))
         .map_or("not calibrated".into(), |c| {
-            format!("calibrated, wire fit {:.2} mm", c.wire_rms_mm)
+            format!(
+                "calibrated, wire fit {:.2} mm, lens {:.3}",
+                c.wire_rms_mm, c.lens_k
+            )
         });
     format!("{state} · {calibration}")
 }

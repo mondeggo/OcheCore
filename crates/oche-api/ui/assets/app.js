@@ -254,17 +254,45 @@ function project(m, [x, y]) {
   return [(m[0][0] * x + m[0][1] * y + m[0][2]) / w, (m[1][0] * x + m[1][1] * y + m[1][2]) / w];
 }
 
-/* SVG board coordinates to image pixels for one camera's calibration. */
+/* Where the camera's lens shows a distortion-free pixel, as
+   `oche_calibration::Lens::distort`: undistorting scales a pixel's offset from
+   the image centre by 1 + lens_k·r², r over the image width. Null where the
+   model stops being one-to-one. */
+function lensDistort(calibration, [u, v]) {
+  const k = calibration.lens_k || 0;
+  const cx = (calibration.width - 1) / 2;
+  const cy = (calibration.height - 1) / 2;
+  const [dx, dy] = [u - cx, v - cy];
+  const target = Math.hypot(dx, dy);
+  if (!k || !target) return [u, v];
+  const a = k / (calibration.width * calibration.width);
+  let r = target;
+  for (let i = 0; i < 20; i += 1) {
+    const slope = 1 + 3 * a * r * r;
+    if (slope <= 0) return null;
+    const step = (r * (1 + a * r * r) - target) / slope;
+    r -= step;
+    if (Math.abs(step) < 1e-9) break;
+  }
+  return r > 0 ? [cx + dx * r / target, cy + dy * r / target] : null;
+}
+
+/* SVG board coordinates to image pixels for one camera's calibration; past
+   where the lens model inverts (far outside the picture) the lens is left out. */
 function boardToImage(calibration) {
   const toImage = invert3(calibration.to_board);
-  return toImage && (([x, y]) => project(toImage, [x, -y]));
+  return toImage && (([x, y]) => {
+    const pixel = project(toImage, [x, -y]);
+    return lensDistort(calibration, pixel) || pixel;
+  });
 }
 
 /* The pixel of a board point given clockwise from the 20, as a hint. */
 function hintAt(calibration, degrees) {
   const map = boardToImage(calibration);
-  if (!map) return null;
-  const [x, y] = map(polar(TWENTY_HINT_MM, -90 + degrees));
+  const pixel = map && map(polar(TWENTY_HINT_MM, -90 + degrees));
+  if (!pixel) return null;
+  const [x, y] = pixel;
   return x >= 0 && y >= 0 ? [Math.round(x), Math.round(y)] : null;
 }
 
@@ -1952,8 +1980,12 @@ async function flattenFrame(blob, calibration) {
       const x = (column + 0.5) * mmPerPx - 235;
       const w = toImage[2][0] * x + toImage[2][1] * y + toImage[2][2];
       if (w * centreW <= 0) continue;
-      const u = Math.round((toImage[0][0] * x + toImage[0][1] * y + toImage[0][2]) / w);
-      const v = Math.round((toImage[1][0] * x + toImage[1][1] * y + toImage[1][2]) / w);
+      const pixel = lensDistort(calibration, [
+        (toImage[0][0] * x + toImage[0][1] * y + toImage[0][2]) / w,
+        (toImage[1][0] * x + toImage[1][1] * y + toImage[1][2]) / w
+      ]);
+      if (!pixel) continue;
+      const [u, v] = pixel.map(Math.round);
       if (u < 0 || v < 0 || u >= bitmap.width || v >= bitmap.height) continue;
       const from = (v * bitmap.width + u) * 4;
       const to = (row * FLAT_SIZE + column) * 4;
@@ -2230,7 +2262,7 @@ function cameraSummary(snapshot, camera, inventory) {
   const calibration = calibrationFor(snapshot.calibration, camera);
   return {
     name,
-    detail: `${state} · ${calibration ? `calibrated, wire fit ${calibration.wire_rms_mm.toFixed(2)} mm` : "not calibrated"}`,
+    detail: `${state} · ${calibration ? `calibrated, wire fit ${calibration.wire_rms_mm.toFixed(2)} mm, lens ${(calibration.lens_k || 0).toFixed(3)}` : "not calibrated"}`,
     problem: snapshot.mode === "live" && (status?.state === "error" || !camera.device)
   };
 }
