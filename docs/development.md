@@ -54,6 +54,6 @@ Crates: `oche-domain` (types and board geometry), `oche-capture` (V4L2),
 `oche-autodarts` (Autodarts board state from native events),
 `oche-api` (native HTTP API, browser UI and Autodarts routes), `oche-cli` (CLI and TUI), and `oche-replay`
 (offline analysis of recordings). See the
-[roadmap](roadmap.md), [deferred discovery](discovery.md),
-[engineering decisions](architecture.md), and [AGENTS.md](../AGENTS.md).
+[roadmap](roadmap.md), [deferred discovery](discovery.md)
+and [engineering decisions](architecture.md).
 Use Conventional Commits, such as `feat(cli): add board controls`.
