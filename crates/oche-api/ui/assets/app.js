@@ -1654,11 +1654,18 @@ function initCalibrationPage() {
       });
     });
     const blocked = !live || !running || Boolean(ui.busy);
-    buttons.fit.disabled = blocked || state.stage !== 0;
+    // Once calibrated, the wires can be fitted again at any time (after the
+    // board or a camera moved), keeping each camera's 20.
+    const refit = state.calibrated && !ui.redo;
+    buttons.fit.textContent = refit ? "Refit the wires" : "Fit the wires";
+    buttons.fit.disabled = blocked || state.stage === 1;
     buttons.save.disabled = blocked || state.stage !== 1;
     buttons.begin.disabled = blocked || state.stage !== 0;
     buttons.find.disabled = blocked || state.stage !== 1;
-    buttons.calibrate.disabled = blocked || state.stage !== 2;
+    buttons.calibrate.textContent = refit ? "Refit the wires" : "Calibrate";
+    buttons.calibrate.disabled = blocked || (state.stage !== 2 && state.stage !== 3);
+    buttons.fit.classList.toggle("is-refit", refit);
+    buttons.calibrate.classList.toggle("is-refit", refit);
     resetButton.disabled = Boolean(ui.busy) || !live;
     setStepStates(3, snapshot);
     setNextEnabled(next, !live || (state.calibrated && !ui.busy && !turned()), CALIBRATION_MODES[ui.mode].blocked);

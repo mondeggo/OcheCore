@@ -1018,6 +1018,11 @@ select {
   visibility: hidden;
 }
 
+/* Except refitting the wires, offered once calibrated. */
+.mission .btn.is-refit {
+  visibility: visible;
+}
+
 /* Darts: the detection strip and board, on the test step and home. */
 .detection-strip {
   display: flex;

@@ -193,8 +193,10 @@ setup** leads back to Settings.
      anticlockwise buttons until they sit on those numbers, then **Save**, which moves that camera's 20 reference
      and refits it. The buttons turn two segments at a time: calibration takes the
      20 to be a segment with a red double, so only every other segment can be it.
-     **Dart at D20** works like `oche-core orient`, then calibrates. **Start over**
-     repeats the steps; the saved calibration is kept until a new one succeeds.
+     **Dart at D20** works like `oche-core orient`, then calibrates. Once
+     calibrated, **Refit the wires** fits the wires again with each camera's 20
+     kept, for when the board or a camera has moved. **Start over** repeats the
+     steps; the saved calibration is kept until a new one succeeds.
   4. **Test:** throw a few darts and check the scores. In demo mode, buttons and
      clicks on the board inject throws.
 - **Debug** (`/debug/`): service commands, demo throws, the saved configuration
