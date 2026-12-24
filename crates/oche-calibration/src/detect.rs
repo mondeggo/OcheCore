@@ -27,8 +27,12 @@ use crate::{Correspondence, Fit, FitError, Homography, Pixel, Residuals};
 
 const RAYS: usize = 1440;
 const RAY_STEP: f64 = 0.5;
-/// Dilation radius that bridges radial wires between coloured segments.
-const BRIDGE: usize = 2;
+/// Dilation radii that bridge radial wires between coloured segments, tried in
+/// turn. The first suits most views; a camera that sees the board at a steep
+/// angle squeezes the far side of the double ring to a few pixels, where the
+/// wires look wider than the segments around them, so wider bridges are tried
+/// when the ring's colour boundaries are not all found.
+const BRIDGES: [usize; 3] = [2, 3, 4];
 /// Rays in a colour run shorter than this are treated as noise.
 const MIN_ARC_RAYS: usize = 4;
 const ITERATIONS: usize = 4;
@@ -117,12 +121,34 @@ pub fn detect(
         .chunks_exact(3)
         .map(|p| classify([p[0], p[1], p[2]]))
         .collect();
-    let components = Components::label(image.width, image.height, &colours);
+    let mut first = None;
+    for bridge in BRIDGES {
+        match detect_bridged(image, &colours, bridge, hint_20, board) {
+            Ok(detection) => return Ok(detection),
+            // Only missing boundaries can come from wires left unbridged; the
+            // first attempt's error is reported if no bridge finds them all.
+            Err(error @ DetectError::Boundaries { .. }) => {
+                first.get_or_insert(error);
+            }
+            Err(error) => return Err(first.unwrap_or(error)),
+        }
+    }
+    Err(first.expect("at least one bridge"))
+}
+
+fn detect_bridged(
+    image: &RgbImage,
+    colours: &[Option<Colour>],
+    bridge: usize,
+    hint_20: Pixel,
+    board: &BoardDimensions,
+) -> Result<Detection, DetectError> {
+    let components = Components::label(image.width, image.height, colours, bridge);
     let (double, treble, mut centre) = components.rings()?;
 
     let mut result = None;
     for _ in 0..ITERATIONS {
-        let rays = cast(image, &colours, &components, centre, double, treble);
+        let rays = cast(image, colours, &components, centre, double, treble);
         let out_of_frame = out_of_frame_degrees(&rays);
         let anchors = anchors_from_rays(&rays, centre, hint_20, board).map_err(|e| match e {
             DetectError::Boundaries { .. } if out_of_frame > 0.0 => DetectError::OutOfFrame {
@@ -175,9 +201,9 @@ struct Components {
 
 impl Components {
     /// Labels the colour mask after dilation bridges the radial wires.
-    fn label(width: usize, height: usize, colours: &[Option<Colour>]) -> Self {
+    fn label(width: usize, height: usize, colours: &[Option<Colour>], bridge: usize) -> Self {
         let coloured: Vec<bool> = colours.iter().map(Option::is_some).collect();
-        let (labels, regions) = label(&dilate(&coloured, width, height, BRIDGE), width);
+        let (labels, regions) = label(&dilate(&coloured, width, height, bridge), width);
         Self {
             width,
             labels,
@@ -601,6 +627,53 @@ mod tests {
             .unwrap();
         let mapped = detection.fit.homography.to_board(probe).unwrap();
         assert_eq!(BoardDimensions::wdf().hit(mapped).label(), "S20");
+    }
+
+    #[test]
+    fn wide_wires_on_a_squeezed_ring_are_bridged() {
+        let mapping = camera();
+        let mut image = render(&mapping, 0.0);
+        // Thicken three neighbouring radial wires on the double ring to 7 px,
+        // as a steep view makes the far side's wires look: two segments are
+        // cut off from the rest of the ring at the first bridge.
+        for wire in [-27.0, -9.0, 9.0] {
+            let inner = mapping
+                .to_image(BoardPoint::polar_cw_from_top(150.0, wire))
+                .unwrap();
+            let outer = mapping
+                .to_image(BoardPoint::polar_cw_from_top(180.0, wire))
+                .unwrap();
+            let (dx, dy) = (outer.x - inner.x, outer.y - inner.y);
+            let length = dx.hypot(dy);
+            for y in 0..image.height {
+                for x in 0..image.width {
+                    let (px, py) = (x as f64 - inner.x, y as f64 - inner.y);
+                    let along = (px * dx + py * dy) / length;
+                    let across = (px * dy - py * dx).abs() / length;
+                    if (0.0..=length).contains(&along) && across <= 3.5 {
+                        image.data[(y * image.width + x) * 3..][..3].copy_from_slice(&[30, 30, 30]);
+                    }
+                }
+            }
+        }
+        let colours: Vec<_> = image
+            .data
+            .chunks_exact(3)
+            .map(|p| classify([p[0], p[1], p[2]]))
+            .collect();
+        let hint = mapping.to_image(BoardPoint::new(0.0, 190.0)).unwrap();
+        let board = BoardDimensions::wdf();
+        assert!(matches!(
+            detect_bridged(&image, &colours, BRIDGES[0], hint, &board),
+            Err(DetectError::Boundaries { .. })
+        ));
+        let detection = detect(&image, hint, &board).unwrap();
+        assert_eq!(detection.anchors.len(), 40);
+        assert!(
+            detection.fit.residuals.rms_mm < 1.5,
+            "{:?}",
+            detection.fit.residuals.rms_mm
+        );
     }
 
     #[test]
