@@ -51,10 +51,10 @@ pub struct Settings {
     /// board. 0 watches the whole frame, as does a camera without a mapping.
     pub watch_radius_mm: f64,
     /// Only pixels within this radius (mm) decide whether the scene moves,
-    /// a little wider than the board for calibration error. The wider
-    /// watched radius above still finds the dart, flight and all, but the
-    /// surround, the wall and players' shadows on them must not keep the
-    /// scene from settling. 0 uses the watched radius.
+    /// while the watched radius above still finds the dart, flight and all.
+    /// 0 uses the watched radius: a flight projects far outside the board and
+    /// keeps swinging after the dart lands, and must settle before the scene
+    /// is judged (see [`MOTION_RADIUS_MM`]).
     pub motion_radius_mm: f64,
     pub motion_factor: usize,
     pub motion_threshold: u8,
@@ -130,9 +130,12 @@ pub struct Settings {
 
 /// Default for [`Settings::watch_radius_mm`].
 pub const WATCH_RADIUS_MM: f64 = 450.0;
-/// Default for [`Settings::motion_radius_mm`]: the double's outer wire at
-/// 170 mm and 2 cm more.
-pub const MOTION_RADIUS_MM: f64 = 190.0;
+/// Default for [`Settings::motion_radius_mm`]: 0, the watched radius. Judging
+/// motion within the board and 2 cm (190 mm, in 0.1.18) can let the scene
+/// settle while a flight, which projects well outside the board, still swings;
+/// on the installed board 6 of 42 darts then came out uncertain (see
+/// `docs/discovery.md`).
+pub const MOTION_RADIUS_MM: f64 = 0.0;
 
 impl Default for Settings {
     fn default() -> Self {

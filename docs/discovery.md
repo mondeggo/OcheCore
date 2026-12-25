@@ -348,7 +348,14 @@ three darts and their removal. Separately, motion is now judged only within
 the dart is still found within the 450 mm watched radius: the surround, the
 wall and players' shadows on them no longer keep the scene from settling. That
 radius is not replayed on the four recorded sessions (not on this machine);
-the 90 s of board frames gave the same three darts with it.
+the 90 s of board frames gave the same three darts with it. It was undone in
+0.1.19: playing on 0.1.18, 6 of 42 darts in six minutes came out uncertain
+("cameras disagree", 27-111 sigma, and once nearly parallel lines); in three
+of them one camera changed 17 000-23 000 px against the others' 2 000-9 000. A
+flight projects well outside the board on these views, so with motion judged
+within 190 mm the scene can settle while it still swings; that is the likely
+cause, not a measured one (no pictures were saved). The default is the watched
+radius again; the setting stays for testing.
 
 Scoring delay (2026-11-06). OcheCore 0.1.6 on the installed board, speed
 `very_high` (30 Hz), waited 1.0 s of stillness at every speed. Polling the
