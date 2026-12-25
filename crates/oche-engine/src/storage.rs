@@ -163,7 +163,8 @@ impl Store {
         let path = self.accuracy_path();
         let mut temp = tempfile::NamedTempFile::new_in(self.dir())?;
         temp.write_all(serde_json::to_string_pretty(&record)?.as_bytes())?;
-        temp.as_file().sync_all()?;
+        // Replaced atomically but not synced: it is written after every dart,
+        // and waiting for an SD card costs more than a lost count is worth.
         temp.persist(&path)
             .context("atomically replace the accuracy counter")?;
         Ok(())

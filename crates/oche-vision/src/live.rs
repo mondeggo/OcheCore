@@ -582,11 +582,18 @@ impl Detector {
             return None;
         }
         self.settled = true;
-        let reference: Vec<GrayImage> = self
-            .cameras
-            .iter()
-            .map(|c| GrayImage::mean(&c.recent.iter().collect::<Vec<_>>()))
-            .collect::<Option<_>>()?;
+        // Each camera's still frames are averaged on its own thread.
+        let reference: Vec<GrayImage> = std::thread::scope(|scope| {
+            let workers: Vec<_> = self
+                .cameras
+                .iter()
+                .map(|c| scope.spawn(move || GrayImage::mean(&c.recent.iter().collect::<Vec<_>>())))
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("averaging a camera's frames panicked"))
+                .collect::<Option<_>>()
+        })?;
         let timestamp = self
             .cameras
             .iter()
@@ -759,6 +766,75 @@ impl Detector {
     }
 }
 
+/// A rectangle of a frame: where something changed, widened by `reach`.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    left: usize,
+    top: usize,
+    width: usize,
+    height: usize,
+}
+
+impl Window {
+    /// Around the set pixels of `mask`; empty when none is set.
+    fn around(mask: &[bool], width: usize, height: usize, reach: usize) -> Self {
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+        for (i, _) in mask.iter().enumerate().filter(|(_, set)| **set) {
+            let (x, y) = (i % width, i / width);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+        if x0 == usize::MAX {
+            return Self {
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 0,
+            };
+        }
+        let (left, top) = (x0.saturating_sub(reach), y0.saturating_sub(reach));
+        let (right, bottom) = ((x1 + reach + 1).min(width), (y1 + reach + 1).min(height));
+        Self {
+            left,
+            top,
+            width: right - left,
+            height: bottom - top,
+        }
+    }
+
+    /// The window's values from a frame-sized buffer.
+    fn crop<T: Copy>(&self, frame: &[T], frame_width: usize) -> Vec<T> {
+        self.map(frame_width, |i| frame[i])
+    }
+
+    /// `value(i)` for each frame index `i` in the window, row by row.
+    fn map<T>(&self, frame_width: usize, value: impl Fn(usize) -> T) -> Vec<T> {
+        let mut out = Vec::with_capacity(self.width * self.height);
+        for y in self.top..self.top + self.height {
+            for x in self.left..self.left + self.width {
+                out.push(value(y * frame_width + x));
+            }
+        }
+        out
+    }
+
+    /// A frame-sized buffer with the window's values and `fill` elsewhere.
+    fn uncrop<T: Copy>(
+        &self,
+        part: &[T],
+        frame_width: usize,
+        frame_height: usize,
+        fill: T,
+    ) -> Vec<T> {
+        let mut out = vec![fill; frame_width * frame_height];
+        for (row, y) in (self.top..self.top + self.height).enumerate() {
+            let from = row * self.width;
+            out[y * frame_width + self.left..y * frame_width + self.left + self.width]
+                .copy_from_slice(&part[from..from + self.width]);
+        }
+        out
+    }
+}
+
 fn change(
     camera: &Camera,
     before: &GrayImage,
@@ -821,43 +897,57 @@ fn change(
         }
     }
     let raw_fresh = raw_fresh.unwrap_or_else(|| fresh_against(before));
+    // The filtering and grouping below look only at the part of the frame where
+    // something changed, widened by the reach of every step, instead of the
+    // whole frame: on a Raspberry Pi that is most of the time from a settled
+    // scene to the score. Within it the result is the same as on the frame.
+    let reach =
+        s.thin_near_old_px + s.group_radius + 2 * s.fresh_open_radius + s.fresh_reconnect_px + 4;
+    let window = Window::around(&raw_fresh, width, height, reach);
+    let crop = |mask: &[bool]| window.crop(mask, width);
+    let raw_part = crop(&raw_fresh);
     // A nudged dart only uncovers or covers a sliver along its edges, while the
     // new dart is a solid silhouette: keep the second. Only next to old darts:
     // elsewhere a thin piece can only be the new dart, seen from afar.
-    let mut fresh = remove_thin(
-        &raw_fresh,
-        width,
-        height,
+    let mut fresh_part = remove_thin(
+        &raw_part,
+        window.width,
+        window.height,
         s.fresh_open_radius,
         s.fresh_reconnect_px,
     );
     if s.thin_near_old_px > 0 {
         let reference = corrected_scene.as_ref().unwrap_or(before);
-        let near_old = dilate(
-            &reference.changed(empty, threshold),
-            width,
-            height,
-            s.thin_near_old_px,
-        );
+        let old = window.map(width, |i| {
+            reference.data[i].abs_diff(empty.data[i]) > threshold
+        });
+        let near_old = dilate(&old, window.width, window.height, s.thin_near_old_px);
         // Off the board, thin changes are always dropped: when a dart lands, the
         // surround (the foam ring) shifts and its edge leaves a long thin strip
         // that would otherwise win the line search over the dart.
         let on_board = camera
             .on_board
             .as_ref()
-            .filter(|(w, h, _)| *w == width && *h == height);
-        for (i, ((kept, raw), near)) in fresh.iter_mut().zip(&raw_fresh).zip(&near_old).enumerate()
+            .filter(|(w, h, _)| *w == width && *h == height)
+            .map(|(_, _, board)| crop(board));
+        for (i, ((kept, raw), near)) in fresh_part
+            .iter_mut()
+            .zip(&raw_part)
+            .zip(&near_old)
+            .enumerate()
         {
-            if !near && on_board.is_none_or(|(_, _, board)| board[i]) {
+            if !near && on_board.as_ref().is_none_or(|board| board[i]) {
                 *kept = *raw;
             }
         }
     }
-    let fresh_pixels = fresh.iter().filter(|m| **m).count();
+    let fresh = window.uncrop(&fresh_part, width, height, false);
+    let fresh_pixels = fresh_part.iter().filter(|m| **m).count();
     // Group nearby pieces of one dart (flight, shaft, barrel) that small gaps
     // in the mask split apart, but fit only changed pixels.
-    let grouped = dilate(&fresh, width, height, s.group_radius);
-    let (labels, regions) = label(&grouped, width);
+    let grouped = dilate(&fresh_part, window.width, window.height, s.group_radius);
+    let (labels_part, regions) = label(&grouped, window.width.max(1));
+    let labels = window.uncrop(&labels_part, width, height, 0);
     let mut by_label: Vec<Vec<(f64, f64)>> = vec![Vec::new(); regions.len() + 1];
     let mut fresh_points: Vec<(u32, (f64, f64))> = Vec::with_capacity(fresh_pixels);
     for (i, _) in fresh.iter().enumerate().filter(|(_, f)| **f) {

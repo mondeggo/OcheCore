@@ -385,7 +385,14 @@ the caller queued its call within another 0.1 s. Replayed on a desktop
 (i7-8700), analysing an arrival took 140-185 ms, most of it in each camera's
 mask filtering over the whole frame, camera after camera; a Raspberry Pi 4 is
 several times slower. The cameras are now analysed in parallel: 70-105 ms on the
-same desktop, same results. Not yet measured on the Pi.
+same desktop, same results. Not yet measured on the Pi. Then, in 0.1.22:
+the mask filtering and grouping work only on the window where something changed
+(0.3-9 ms per camera instead of about 22), the still frames are averaged
+image by image and each camera on its own thread (16 ms before), and the
+throw's event is published before anything is written: the accuracy count is
+written after the event and no longer synced to the card, and a correction's
+pictures are written on their own thread. An arrival then took 52-58 ms on the
+desktop (about 100 ms with two darts already in), against 140-185 ms in 0.1.20.
 
 Scoring delay (2026-11-06). OcheCore 0.1.6 on the installed board, speed
 `very_high` (30 Hz), waited 1.0 s of stillness at every speed. Polling the

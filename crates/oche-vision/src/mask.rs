@@ -102,11 +102,15 @@ impl GrayImage {
             return None;
         }
         let n = images.len() as u32;
-        let data = (0..first.data.len())
-            .map(|i| {
-                ((images.iter().map(|img| u32::from(img.data[i])).sum::<u32>() + n / 2) / n) as u8
-            })
-            .collect();
+        // Summed image by image, which the compiler vectorises, rather than
+        // pixel by pixel across the images.
+        let mut sums = vec![0u32; first.data.len()];
+        for image in images {
+            for (sum, value) in sums.iter_mut().zip(&image.data) {
+                *sum += u32::from(*value);
+            }
+        }
+        let data = sums.iter().map(|sum| ((sum + n / 2) / n) as u8).collect();
         Some(Self {
             width: first.width,
             height: first.height,

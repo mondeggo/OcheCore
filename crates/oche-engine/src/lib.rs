@@ -32,6 +32,10 @@ pub struct Engine {
     /// uncertain, or counted before the last counter reset).
     detected: Vec<Option<String>>,
     accuracy: Accuracy,
+    /// The count changed since it was last written (see [`Self::publish`]).
+    accuracy_dirty: bool,
+    /// Corrections being written on their own threads.
+    saving: Vec<std::thread::JoinHandle<()>>,
     physical_darts: Option<u8>,
     revision: u64,
     sequence: u64,
@@ -117,6 +121,8 @@ impl Engine {
             evidence: Vec::new(),
             detected: Vec::new(),
             accuracy,
+            accuracy_dirty: false,
+            saving: Vec::new(),
             physical_darts: (mode == Mode::Demo).then_some(0),
             revision: 0,
             sequence: 0,
@@ -232,6 +238,17 @@ impl Engine {
         }
         self.history.push_back(event.clone());
         let _ = self.events.send(event);
+        // Written once the event is out: a dart reaches its clients before
+        // the count of darts reaches the disk.
+        if self.accuracy_dirty {
+            self.accuracy_dirty = false;
+            if let Err(e) = self
+                .store
+                .save_accuracy(self.config.board.id, &self.accuracy)
+            {
+                eprintln!("Could not save the accuracy count: {e:#}");
+            }
+        }
     }
 
     pub fn command(&mut self, command: Command) -> Result<Snapshot, ApiError> {
@@ -552,13 +569,9 @@ impl Engine {
     }
 
     /// A failure to save is reported; the count in memory stays current.
-    fn save_accuracy(&self) {
-        if let Err(e) = self
-            .store
-            .save_accuracy(self.config.board.id, &self.accuracy)
-        {
-            eprintln!("Could not save the accuracy count: {e:#}");
-        }
+    /// The count is written after the next event is published.
+    fn save_accuracy(&mut self) {
+        self.accuracy_dirty = true;
     }
 
     /// The folder for diagnostics, beside the configuration file.
@@ -566,20 +579,40 @@ impl Engine {
         self.store.dir().join("debug")
     }
 
-    /// A failure to save is reported but never undoes the correction.
-    fn save_correction(&self, dart: u8, detected: &Throw, index: usize) {
+    /// Written on its own thread, so the pictures never hold up the next
+    /// dart; a failure to save is reported but never undoes the correction.
+    fn save_correction(&mut self, dart: u8, detected: &Throw, index: usize) {
         let snapshot = self.snapshot();
-        let entry = corrections::Correction {
-            snapshot: &snapshot,
-            dart,
-            detected,
-            corrected: &self.throws[index],
-            evidence: self.evidence.get(index).and_then(Option::as_ref),
-        };
+        let detected = detected.clone();
+        let corrected = self.throws[index].clone();
+        let evidence = self.evidence.get(index).cloned().flatten();
         let keep = self.config.debug.keep_corrections as usize;
-        match corrections::save(&self.debug_dir(), &entry, keep) {
-            Ok(path) => eprintln!("Saved the corrected dart to {}", path.display()),
-            Err(e) => eprintln!("Could not save the corrected dart: {e}"),
+        let dir = self.debug_dir();
+        self.saving.retain(|thread| !thread.is_finished());
+        let thread = std::thread::Builder::new()
+            .name("save-correction".into())
+            .spawn(move || {
+                let entry = corrections::Correction {
+                    snapshot: &snapshot,
+                    dart,
+                    detected: &detected,
+                    corrected: &corrected,
+                    evidence: evidence.as_ref(),
+                };
+                match corrections::save(&dir, &entry, keep) {
+                    Ok(path) => eprintln!("Saved the corrected dart to {}", path.display()),
+                    Err(e) => eprintln!("Could not save the corrected dart: {e}"),
+                }
+            });
+        if let Ok(thread) = thread {
+            self.saving.push(thread);
+        }
+    }
+
+    /// Waits for the corrections still being written, as on shutdown.
+    pub fn finish_saves(&mut self) {
+        for thread in self.saving.drain(..) {
+            let _ = thread.join();
         }
     }
 
@@ -771,6 +804,8 @@ mod tests {
         .unwrap();
         let after = correct(&mut e, "T20", Some([0.0, 103.0])).unwrap();
         assert_eq!(after.throws[0].position, Some([0.0, 103.0]));
+        // The pictures are written on their own thread.
+        e.finish_saves();
         let entries: Vec<_> = std::fs::read_dir(dir.path().join("debug"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
