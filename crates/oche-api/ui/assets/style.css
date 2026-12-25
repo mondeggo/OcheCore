@@ -2085,3 +2085,10 @@ button.dart-slot:hover {
     justify-self: end;
   }
 }
+
+/* The cameras' loupe beside the pointer while a dart is corrected. */
+.camera-loupe { position: fixed; z-index: 70; display: flex; gap: 8px; padding: 8px; border-radius: 12px; background: rgb(10 10 12 / .88); box-shadow: 0 10px 30px rgb(0 0 0 / .45); pointer-events: none; }
+.camera-loupe[hidden] { display: none; }
+.camera-loupe figure { margin: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.camera-loupe canvas { border-radius: 8px; background: #000; }
+.camera-loupe figcaption { color: #f4f4f5; font-size: .75rem; font-weight: 700; }

@@ -1844,6 +1844,99 @@ function stripState(snapshot) {
    coordinates, or the middle of its segment when only the label is known. */
 const dartPoint = dart => dart.position ? [dart.position[0], -dart.position[1]] : labelPoint(dart.label);
 
+/* A loupe of the cameras' own pictures beside the pointer, for placing a dart
+   exactly: through each calibration a board point has a pixel in every
+   camera's picture, so each pane shows the same few millimetres of the board,
+   face-on, with a cross at the point. A dart's tip touches the board, so it is
+   under the cross in every camera at once. Resolves to null without a
+   calibrated, streaming camera. */
+const LOUPE_SPAN_MM = 24;
+const LOUPE_SIZE_PX = 150;
+async function createCameraLoupe(snapshot) {
+  const cameras = snapshot.mode !== "live" ? [] : snapshot.config.cameras
+    .filter(camera => calibrationFor(snapshot.calibration, camera) && isStreaming(snapshot, camera.slot));
+  const views = (await Promise.all(cameras.map(async camera => {
+    const calibration = calibrationFor(snapshot.calibration, camera);
+    const toImage = invert3(calibration.to_board);
+    const response = await fetch(api.snapshotUrl(camera.slot), { cache: "no-store" });
+    if (!toImage || !response.ok) return null;
+    const bitmap = await createImageBitmap(await response.blob());
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const context = canvas.getContext("2d");
+    context.drawImage(bitmap, 0, 0);
+    return { slot: camera.slot, calibration, toImage, pixels: context.getImageData(0, 0, bitmap.width, bitmap.height) };
+  }))).filter(Boolean);
+  if (!views.length) return null;
+  const element = document.createElement("div");
+  element.className = "camera-loupe";
+  element.hidden = true;
+  element.setAttribute("aria-hidden", "true");
+  const scale = window.devicePixelRatio || 1;
+  const panes = views.map(view => {
+    const figure = document.createElement("figure");
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = Math.round(LOUPE_SIZE_PX * scale);
+    canvas.style.width = canvas.style.height = `${LOUPE_SIZE_PX}px`;
+    const caption = document.createElement("figcaption");
+    caption.textContent = `Camera ${view.slot}`;
+    figure.append(canvas, caption);
+    element.append(figure);
+    return { view, canvas, context: canvas.getContext("2d") };
+  });
+  document.body.append(element);
+  const paint = ({ view, canvas, context }, x, y) => {
+    const size = canvas.width;
+    const image = context.createImageData(size, size);
+    const { toImage: m, pixels, calibration } = view;
+    const centreW = m[2][2];
+    const mmPerPx = LOUPE_SPAN_MM / size;
+    for (let row = 0; row < size; row += 1) {
+      const by = y + LOUPE_SPAN_MM / 2 - (row + 0.5) * mmPerPx;
+      for (let column = 0; column < size; column += 1) {
+        const bx = x - LOUPE_SPAN_MM / 2 + (column + 0.5) * mmPerPx;
+        const w = m[2][0] * bx + m[2][1] * by + m[2][2];
+        if (w * centreW <= 0) continue;
+        const pixel = lensDistort(calibration, [
+          (m[0][0] * bx + m[0][1] * by + m[0][2]) / w,
+          (m[1][0] * bx + m[1][1] * by + m[1][2]) / w
+        ]);
+        if (!pixel) continue;
+        const [u, v] = pixel.map(Math.round);
+        if (u < 0 || v < 0 || u >= pixels.width || v >= pixels.height) continue;
+        const from = (v * pixels.width + u) * 4;
+        const to = (row * size + column) * 4;
+        image.data[to] = pixels.data[from];
+        image.data[to + 1] = pixels.data[from + 1];
+        image.data[to + 2] = pixels.data[from + 2];
+        image.data[to + 3] = 255;
+      }
+    }
+    context.putImageData(image, 0, 0);
+    context.strokeStyle = "#ff2d55";
+    context.lineWidth = Math.max(1, scale);
+    const middle = size / 2, gap = size * 0.06, arm = size * 0.22;
+    context.beginPath();
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      context.moveTo(middle + dx * gap, middle + dy * gap);
+      context.lineTo(middle + dx * arm, middle + dy * arm);
+    }
+    context.stroke();
+  };
+  return {
+    /* Board mm with +y to the 20, beside the pointer at clientX/clientY. */
+    show(x, y, clientX, clientY) {
+      panes.forEach(pane => paint(pane, x, y));
+      element.hidden = false;
+      const width = element.offsetWidth, height = element.offsetHeight;
+      const left = clientX + 24 + width > innerWidth ? clientX - 24 - width : clientX + 24;
+      element.style.left = `${Math.max(8, left)}px`;
+      element.style.top = `${Math.min(Math.max(8, clientY - height / 2), innerHeight - height - 8)}px`;
+    },
+    hide() { element.hidden = true; },
+    remove() { element.remove(); }
+  };
+}
+
 /* Shared by the test step, the board view and debug; `interactive` boards
    take demo throws. Clicking a dart in the strip, then where it really is on
    the board, corrects it (correct_throw with that position). */
@@ -1862,8 +1955,13 @@ function createPlayView(interactive = false) {
   const slots = document.getElementById("dart-slots");
   const total = document.getElementById("visit-total");
   const boardState = document.getElementById("board-state");
-  /* The dart being corrected (0-2), or null. */
+  /* The dart being corrected (0-2), or null, and the cameras' loupe for it. */
   let correcting = null;
+  let loupe = null;
+  const dropLoupe = () => {
+    loupe?.remove();
+    loupe = null;
+  };
 
   function render(snapshot) {
     const { throws } = snapshot;
@@ -1874,6 +1972,7 @@ function createPlayView(interactive = false) {
       drawn = fresh;
     }
     if (correcting !== null && !throws[correcting]) correcting = null;
+    if (correcting === null) dropLoupe();
     board.classList.toggle("is-correcting", correcting !== null);
     slots.innerHTML = [0, 1, 2].map(index => {
       const dart = throws[index];
@@ -1932,7 +2031,15 @@ function createPlayView(interactive = false) {
     if (!button || !daemon.snapshot) return;
     const index = Number(button.dataset.correct);
     correcting = correcting === index ? null : index;
-    if (correcting !== null) toast(`Click where dart ${index + 1} really is on the board.`);
+    dropLoupe();
+    if (correcting !== null) {
+      toast(`Click where dart ${index + 1} really is on the board. With a mouse, the loupe shows each camera's picture under the pointer: put the cross on the dart's tip.`);
+      const asked = correcting;
+      createCameraLoupe(daemon.snapshot).then(made => {
+        if (correcting === asked && !loupe) loupe = made;
+        else made?.remove();
+      }).catch(() => {});
+    }
     render(daemon.snapshot);
   });
 
@@ -1947,6 +2054,7 @@ function createPlayView(interactive = false) {
     const { revision, session_id: session } = daemon.snapshot;
     const dart = correcting + 1;
     correcting = null;
+    dropLoupe();
     await attempt(api.command("correct_throw", {
       dart,
       label,
@@ -1956,6 +2064,13 @@ function createPlayView(interactive = false) {
     }), `Dart ${dart} corrected to ${label}.`);
     render(daemon.snapshot);
   }, true);
+
+  board.addEventListener("pointermove", event => {
+    if (correcting === null || !loupe || event.pointerType !== "mouse") return;
+    const point = svgPoint(board, event);
+    loupe.show(point.x, -point.y, event.clientX, event.clientY);
+  });
+  board.addEventListener("pointerleave", () => loupe?.hide());
 
   return { board, render, showPhoto };
 }

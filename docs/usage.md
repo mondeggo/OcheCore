@@ -199,6 +199,10 @@ setup** leads back to Settings.
      steps; the saved calibration is kept until a new one succeeds.
   4. **Test:** throw a few darts and check the scores. In demo mode, buttons and
      clicks on the board inject throws.
+     To put a dart right, click it in the visit strip, then click where it really
+     is on the board. With a mouse, a loupe beside the pointer shows that spot in
+     each calibrated camera's picture, with a cross where the dart's tip goes: the
+     tip touches the board, so it sits under the cross in every camera at once.
 - **Debug** (`/debug/`): service commands, demo throws, the saved configuration
   as config keys, and the raw event log. The Visit panel switches between the
   board and **Cameras**: a still picture from each camera, retaken only after a
