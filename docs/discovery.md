@@ -368,6 +368,25 @@ lines that do not meet are still dismissed, so an uneven change of light stays
 a non-event. A dart that bounces out leaves nothing to see and is still not
 reported; Oche can add it by hand.
 
+Surround edge taken for the dart (2026-12-25). A dart in the 4, plainly on the
+board, was reported as a miss 250 mm away with all three lines agreeing. Replayed
+from its saved pictures (`debug/…-dart1-MISS-to-S4`), cameras 1 and 2 had fitted
+their line not to the dart but to the outer edge of the foam surround: the
+surround moves when a dart lands, and its edge leaves a long strip one or two
+pixels wide that beat the dart in the longest-line search. Off the board (10 mm
+past the double's outer wire), thin changes are now always dropped, as they were
+already next to old darts; the dart then came out S4 at (95.8, 82.6) mm against
+the correction's (97.2, 80.4), and the afternoon's recorded throws were
+unchanged.
+
+Arrival time (2026-12-25). From the first motion to `throw_accepted`, seven
+darts took 1.2-2.4 s (median about 1.5 s); Oche showed each about 0.1 s later and
+the caller queued its call within another 0.1 s. Replayed on a desktop
+(i7-8700), analysing an arrival took 140-185 ms, most of it in each camera's
+mask filtering over the whole frame, camera after camera; a Raspberry Pi 4 is
+several times slower. The cameras are now analysed in parallel: 70-105 ms on the
+same desktop, same results. Not yet measured on the Pi.
+
 Scoring delay (2026-11-06). OcheCore 0.1.6 on the installed board, speed
 `very_high` (30 Hz), waited 1.0 s of stillness at every speed. Polling the
 snapshot's `motion` flag every 50 ms and following `/api/v1/events` from the LAN,

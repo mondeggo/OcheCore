@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// Maps an image line through two pixels onto the board plane.
-pub trait LineMapper: Send {
+pub trait LineMapper: Send + Sync {
     fn line_to_board(&self, a: (f64, f64), b: (f64, f64)) -> Option<BoardLine>;
     /// The board-plane point (mm) a pixel looks at, or `None` when its ray
     /// does not meet the board plane in front of the camera.
@@ -127,6 +127,10 @@ pub struct Settings {
     /// knows the board's dimensions.
     pub occupancy: OccupancySettings,
 }
+
+/// Changes this far past the double's outer wire count as on the board; beyond
+/// it, thin changes are taken for the surround shifting (see [`change`]).
+pub const OFF_BOARD_MARGIN_MM: f64 = 10.0;
 
 /// Default for [`Settings::watch_radius_mm`].
 pub const WATCH_RADIUS_MM: f64 = 450.0;
@@ -285,6 +289,9 @@ struct Camera {
     mapper: Option<Box<dyn LineMapper>>,
     /// Watched pixels for frames of this size, from the mapper.
     watched: Option<(usize, usize, Vec<bool>)>,
+    /// Pixels on the board, out to [`OFF_BOARD_MARGIN_MM`] past the double, for
+    /// their frame size (see [`change`]).
+    on_board: Option<(usize, usize, Vec<bool>)>,
     /// Pixels of the downsampled frame that decide motion, for its size.
     moving: Option<(usize, usize, Vec<bool>)>,
     /// Scoring cells for frames of their size, from the mapper.
@@ -352,6 +359,24 @@ impl Camera {
 }
 
 impl Camera {
+    /// Remembers which pixels look at the board, out to `radius_mm`.
+    fn map_board(&mut self, luma: &GrayImage, radius_mm: f64) {
+        let Some(mapper) = self.mapper.as_ref() else {
+            return;
+        };
+        let (width, height) = (luma.width, luma.height);
+        if !matches!(&self.on_board, Some((w, h, _)) if *w == width && *h == height) {
+            let on_board = (0..width * height)
+                .map(|i| {
+                    mapper
+                        .pixel_to_board(((i % width) as f64, (i / width) as f64))
+                        .is_some_and(|(x, y)| x.hypot(y) <= radius_mm)
+                })
+                .collect();
+            self.on_board = Some((width, height, on_board));
+        }
+    }
+
     /// Sets pixels of the downsampled frame outside the motion radius to
     /// black, the same in every frame, so they never count as motion.
     fn blank_still(&mut self, small: &mut GrayImage, factor: usize, radius_mm: f64) {
@@ -392,6 +417,7 @@ impl Detector {
                     slot,
                     mapper,
                     watched: None,
+                    on_board: None,
                     moving: None,
                     cells: None,
                     previous_small: None,
@@ -497,12 +523,16 @@ impl Detector {
 
     pub fn push(&mut self, slot: u8, timestamp: f64, mut luma: GrayImage) -> Option<Event> {
         let settings = self.settings;
+        let board_radius = self
+            .board
+            .map_or(BoardDimensions::wdf().double_outer, |b| b.double_outer);
         let camera = self.cameras.iter_mut().find(|c| c.slot == slot)?;
         if timestamp <= camera.latest {
             return None;
         }
         camera.latest = timestamp;
         camera.blank_unwatched(&mut luma, settings.watch_radius_mm);
+        camera.map_board(&luma, board_radius + OFF_BOARD_MARGIN_MM);
         let mut small = luma.downsample(settings.motion_factor);
         camera.blank_still(
             &mut small,
@@ -623,14 +653,25 @@ impl Detector {
             self.visit_pixels = vec![0; self.cameras.len()];
             return Some(Event::Disturbance { timestamp });
         }
-        let mut changes: Vec<CameraChange> = self
-            .cameras
-            .iter()
-            .zip(before.iter().zip(&reference).zip(empty))
-            .map(|(camera, ((before, after), empty))| {
-                change(camera, before, after, empty, &settings, self.keep_detail)
-            })
-            .collect();
+        // Each camera's change is analysed on its own thread: on a Raspberry Pi
+        // the three together otherwise take most of the time from a settled
+        // scene to the score.
+        let keep_detail = self.keep_detail;
+        let mut changes: Vec<CameraChange> = std::thread::scope(|scope| {
+            let workers: Vec<_> = self
+                .cameras
+                .iter()
+                .zip(before.iter().zip(&reference).zip(empty))
+                .map(|(camera, ((before, after), empty))| {
+                    scope
+                        .spawn(move || change(camera, before, after, empty, &settings, keep_detail))
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("a camera's change analysis panicked"))
+                .collect()
+        });
         if changes
             .iter()
             .all(|c| c.changed_pixels < settings.min_region)
@@ -798,8 +839,16 @@ fn change(
             height,
             s.thin_near_old_px,
         );
-        for ((kept, raw), near) in fresh.iter_mut().zip(&raw_fresh).zip(&near_old) {
-            if !near {
+        // Off the board, thin changes are always dropped: when a dart lands, the
+        // surround (the foam ring) shifts and its edge leaves a long thin strip
+        // that would otherwise win the line search over the dart.
+        let on_board = camera
+            .on_board
+            .as_ref()
+            .filter(|(w, h, _)| *w == width && *h == height);
+        for (i, ((kept, raw), near)) in fresh.iter_mut().zip(&raw_fresh).zip(&near_old).enumerate()
+        {
+            if !near && on_board.is_none_or(|(_, _, board)| board[i]) {
                 *kept = *raw;
             }
         }
@@ -1649,6 +1698,54 @@ mod tests {
                 if occupancy.iter().all(|(_, area)| *area == 0.0)),
             "with it, the board is still empty"
         );
+    }
+
+    #[test]
+    fn the_surround_shifting_off_the_board_does_not_hide_the_dart() {
+        use crate::occupancy::tests::board_frame;
+        let empty = board_frame(&BoardDimensions::wdf(), 1.0);
+        // The dart, tip at (40, 40) mm (2 mm per pixel, the bull at (100, 100)),
+        // and a one-pixel strip off the board, longer than the dart, where the
+        // surround's edge moved when it landed.
+        let draw =
+            |image: &mut GrayImage, from: (f64, f64), to: (f64, f64), half: i64, value: u8| {
+                for step in 0..=400 {
+                    let t = f64::from(step) / 400.0;
+                    let (x, y) = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+                    for dx in -half..=half {
+                        for dy in -half..=half {
+                            let (px, py) = (
+                                (x.round() as i64 + dx) as usize,
+                                (y.round() as i64 + dy) as usize,
+                            );
+                            image.data[py * image.width + px] = value;
+                        }
+                    }
+                }
+            };
+        let view = |flight: (f64, f64)| {
+            let mut image = empty.clone();
+            draw(&mut image, (120.0, 80.0), flight, 1, 240);
+            draw(&mut image, (5.0, 160.0), (60.0, 198.0), 0, 250);
+            image
+        };
+        let (one, two) = (view((150.0, 60.0)), view((90.0, 45.0)));
+        let mut detector = board_detector(true);
+        let mut t = 0.0;
+        let mut events = feed(&mut detector, &mut t, &empty, 2.0);
+        for _ in 0..20 {
+            events.extend(detector.push(1, t, one.clone()));
+            events.extend(detector.push(2, t, two.clone()));
+            t += 0.1;
+        }
+        let [Event::Baseline { .. }, Event::Arrival { impact, .. }] = events.as_slice() else {
+            panic!(
+                "expected a baseline and an arrival, got {} events",
+                events.len()
+            );
+        };
+        let point = impact.as_ref().expect("both cameras see the dart").point;
+        assert!((point.x - 40.0).hypot(point.y - 40.0) < 4.0, "{point:?}");
     }
 
     #[test]
