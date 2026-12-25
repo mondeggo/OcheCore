@@ -34,6 +34,13 @@ pub struct OccupancySettings {
     /// Pixels nearer than this to a ring or radial wire (centre line) are
     /// skipped.
     pub wire_margin_mm: f64,
+    /// ... or nearer than this many of the pixel's own sizes, whichever is
+    /// wider. A camera that sees the board at a steep angle squeezes the far
+    /// side so much that one pixel spans several millimetres there: with the
+    /// margin in millimetres alone, pixels mixing a wire or a ring's edge with
+    /// the cell around it were kept, and since each covers a large board area
+    /// they alone made an empty board read as occupied.
+    pub wire_margin_px: f64,
     /// Radial cells per single area (1 to 5): a long cell spans the light's
     /// fall-off, a short one is mostly covered by a dart lying in it.
     pub single_bins: usize,
@@ -53,6 +60,7 @@ impl Default for OccupancySettings {
         Self {
             threshold: 40,
             wire_margin_mm: 2.0,
+            wire_margin_px: 2.5,
             single_bins: 3,
             speck_radius: 1,
             occupied_mm2: 50.0,
@@ -94,9 +102,6 @@ impl Cells {
                 let Some(p) = point(x, y) else {
                     continue;
                 };
-                let Some(cell) = cell(board, settings.wire_margin_mm, bins, p) else {
-                    continue;
-                };
                 // The board area this pixel covers, from its neighbours.
                 let (Some(right), Some(below)) = (
                     point(x + 1, y).or_else(|| point(x.wrapping_sub(1), y)),
@@ -110,6 +115,11 @@ impl Cells {
                 if !area.is_finite() {
                     continue;
                 }
+                let size = ax.hypot(ay).max(bx.hypot(by));
+                let margin = settings.wire_margin_mm.max(settings.wire_margin_px * size);
+                let Some(cell) = cell(board, margin, bins, p) else {
+                    continue;
+                };
                 pixels.push(((y * width + x) as u32, cell, area as f32));
                 (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
             }
@@ -382,6 +392,41 @@ pub(crate) mod tests {
             area > OccupancySettings::default().occupied_mm2,
             "{area} mm²"
         );
+    }
+
+    /// [`Scaled`] off by 3.5 px (7 mm) to the right, as a calibration
+    /// can be on the far side of a steep view, where a pixel spans
+    /// millimetres.
+    struct Misaligned;
+
+    impl LineMapper for Misaligned {
+        fn line_to_board(&self, a: (f64, f64), b: (f64, f64)) -> Option<BoardLine> {
+            Scaled.line_to_board((a.0 + 3.5, a.1), (b.0 + 3.5, b.1))
+        }
+
+        fn pixel_to_board(&self, pixel: (f64, f64)) -> Option<(f64, f64)> {
+            Scaled.pixel_to_board((pixel.0 + 3.5, pixel.1))
+        }
+    }
+
+    #[test]
+    fn an_empty_board_reads_empty_through_a_calibration_off_by_pixels() {
+        let board = BoardDimensions::wdf();
+        let image = board_frame(&board, 1.0);
+        let settings = OccupancySettings::default();
+        let judge = |settings: &OccupancySettings| {
+            Cells::new(&Misaligned, &board, image.width, image.height, settings)
+                .judge(&image, settings)
+                .unwrap()
+                .outlying_mm2
+        };
+        // A margin in millimetres alone keeps the ring edges in the cells.
+        let millimetres = OccupancySettings {
+            wire_margin_px: 0.0,
+            ..settings
+        };
+        assert!(judge(&millimetres) > settings.occupied_mm2);
+        assert_eq!(judge(&settings), 0.0);
     }
 
     #[test]

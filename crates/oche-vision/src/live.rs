@@ -50,6 +50,12 @@ pub struct Settings {
     /// projects onto the plane outside the board, so this is wider than the
     /// board. 0 watches the whole frame, as does a camera without a mapping.
     pub watch_radius_mm: f64,
+    /// Only pixels within this radius (mm) decide whether the scene moves,
+    /// a little wider than the board for calibration error. The wider
+    /// watched radius above still finds the dart, flight and all, but the
+    /// surround, the wall and players' shadows on them must not keep the
+    /// scene from settling. 0 uses the watched radius.
+    pub motion_radius_mm: f64,
     pub motion_factor: usize,
     pub motion_threshold: u8,
     /// Changed fraction of the downsampled frame below which a camera is still.
@@ -124,11 +130,15 @@ pub struct Settings {
 
 /// Default for [`Settings::watch_radius_mm`].
 pub const WATCH_RADIUS_MM: f64 = 450.0;
+/// Default for [`Settings::motion_radius_mm`]: the double's outer wire at
+/// 170 mm and 2 cm more.
+pub const MOTION_RADIUS_MM: f64 = 190.0;
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             watch_radius_mm: WATCH_RADIUS_MM,
+            motion_radius_mm: MOTION_RADIUS_MM,
             motion_factor: 4,
             motion_threshold: 15,
             still_fraction: 0.0005,
@@ -272,6 +282,8 @@ struct Camera {
     mapper: Option<Box<dyn LineMapper>>,
     /// Watched pixels for frames of this size, from the mapper.
     watched: Option<(usize, usize, Vec<bool>)>,
+    /// Pixels of the downsampled frame that decide motion, for its size.
+    moving: Option<(usize, usize, Vec<bool>)>,
     /// Scoring cells for frames of their size, from the mapper.
     cells: Option<Cells>,
     previous_small: Option<GrayImage>,
@@ -336,6 +348,35 @@ impl Camera {
     }
 }
 
+impl Camera {
+    /// Sets pixels of the downsampled frame outside the motion radius to
+    /// black, the same in every frame, so they never count as motion.
+    fn blank_still(&mut self, small: &mut GrayImage, factor: usize, radius_mm: f64) {
+        let Some(mapper) = self.mapper.as_ref().filter(|_| radius_mm > 0.0) else {
+            return;
+        };
+        let (width, height) = (small.width, small.height);
+        if !matches!(&self.moving, Some((w, h, _)) if *w == width && *h == height) {
+            let centre = |i: usize| (i as f64 + 0.5) * factor as f64;
+            let moving = (0..width * height)
+                .map(|i| {
+                    mapper
+                        .pixel_to_board((centre(i % width), centre(i / width)))
+                        .is_some_and(|(x, y)| x.hypot(y) <= radius_mm)
+                })
+                .collect();
+            self.moving = Some((width, height, moving));
+        }
+        if let Some((_, _, moving)) = &self.moving {
+            for (pixel, moving) in small.data.iter_mut().zip(moving) {
+                if !moving {
+                    *pixel = 0;
+                }
+            }
+        }
+    }
+}
+
 impl Detector {
     /// One entry per camera slot; a camera without a mapper still contributes
     /// to stillness and occupancy but not to impact estimation.
@@ -348,6 +389,7 @@ impl Detector {
                     slot,
                     mapper,
                     watched: None,
+                    moving: None,
                     cells: None,
                     previous_small: None,
                     still_since: None,
@@ -458,7 +500,12 @@ impl Detector {
         }
         camera.latest = timestamp;
         camera.blank_unwatched(&mut luma, settings.watch_radius_mm);
-        let small = luma.downsample(settings.motion_factor);
+        let mut small = luma.downsample(settings.motion_factor);
+        camera.blank_still(
+            &mut small,
+            settings.motion_factor,
+            settings.motion_radius_mm,
+        );
         let still = camera.previous_small.as_ref().is_some_and(|previous| {
             previous.width == small.width
                 && previous.height == small.height
@@ -1227,11 +1274,12 @@ mod tests {
                 flighted_frame((100.0, 100.0), (60.0, 60.0)),
             ),
         ];
-        let run = |radius_mm: f64| -> Vec<Event> {
+        let run = |radius_mm: f64, motion_radius_mm: f64| -> Vec<Event> {
             let mut detector = Detector::new(
                 vec![(1, Some(Box::new(Offset))), (2, Some(Box::new(Offset)))],
                 Settings {
                     watch_radius_mm: radius_mm,
+                    motion_radius_mm,
                     ..Settings::default()
                 },
             );
@@ -1250,14 +1298,19 @@ mod tests {
             }
             events
         };
-        let watched = run(90.0);
-        let [Event::Baseline { .. }, Event::Arrival { impact, .. }] = watched.as_slice() else {
-            panic!("expected a baseline and an arrival, got {}", watched.len());
+        let arrives = |events: Vec<Event>| {
+            let [Event::Baseline { .. }, Event::Arrival { impact, .. }] = events.as_slice() else {
+                panic!("expected a baseline and an arrival, got {}", events.len());
+            };
+            let point = impact.as_ref().expect("two lines through the bull").point;
+            assert!(point.radius() < 3.0, "{point:?}");
         };
-        let point = impact.as_ref().expect("two lines through the bull").point;
-        assert!(point.radius() < 3.0, "{point:?}");
+        arrives(run(90.0, 0.0));
         // Watching the whole frame, the movement keeps the scene from settling.
-        assert!(run(0.0).is_empty());
+        assert!(run(0.0, 0.0).is_empty());
+        // Watching the whole frame for the dart but judging motion only near
+        // the board, the scene settles and the dart is found.
+        arrives(run(0.0, 100.0));
     }
 
     #[test]

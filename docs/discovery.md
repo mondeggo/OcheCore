@@ -329,6 +329,27 @@ removes such movement; a synthetic test covers that. Anything moving within
 450 mm of the bull on the board plane, which includes the board's surround and
 part of the wall around it, is still watched.
 
+Empty board read as occupied, and motion beside the board (2026-12-25).
+On the installed board (0.1.17, calibrated the day before with the lens), the
+board stayed "not empty" on an empty board after every start, so no dart was
+ever scored: `oche-replay occupancy` on frames sampled from the board (about
+5 per second per camera over 90 s) measured 483-691 mm² on camera 2 against
+0-9 mm² on the others. The outlying pixels lay along the double ring's inner
+edge on the far side of that camera, where the steep view makes one pixel span
+several millimetres: a pixel or two of calibration error there put the ring's
+edge outside the 2 mm wire margin, and each such pixel weighs a large area.
+Wires are now also skipped within 2.5 of the pixel's own sizes
+(`OccupancySettings::wire_margin_px`): 0 mm² in every camera on those empty
+frames (2.0 px still left 23-49 mm²), while the visit's first dart still
+measured 100, 1414 and 364 mm². Replaying the frames, the detector before the
+change waited on "not empty" throughout; after it, it took the empty board, the
+three darts and their removal. Separately, motion is now judged only within
+190 mm of the bull (`Settings::motion_radius_mm`), the board and 2 cm, while
+the dart is still found within the 450 mm watched radius: the surround, the
+wall and players' shadows on them no longer keep the scene from settling. That
+radius is not replayed on the four recorded sessions (not on this machine);
+the 90 s of board frames gave the same three darts with it.
+
 Scoring delay (2026-11-06). OcheCore 0.1.6 on the installed board, speed
 `very_high` (30 Hz), waited 1.0 s of stillness at every speed. Polling the
 snapshot's `motion` flag every 50 ms and following `/api/v1/events` from the LAN,
