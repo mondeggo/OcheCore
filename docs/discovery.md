@@ -357,6 +357,17 @@ within 190 mm the scene can settle while it still swings; that is the likely
 cause, not a measured one (no pictures were saved). The default is the watched
 radius again; the setting stays for testing.
 
+First dart off the board (2026-12-25). On the installed board, misses were
+sometimes never reported. When a visit's first dart lands, the board was empty
+and the empty-board check looks only at the scoring cells; a dart in the
+surround leaves them uniform, so the change was dismissed as the board merely
+looking different (exposure settling). Darts after the first are judged against
+a non-empty scene and were reported. A change on an empty board is now a dart
+when the cameras' lines meet off the board (beyond the double's outer wire);
+lines that do not meet are still dismissed, so an uneven change of light stays
+a non-event. A dart that bounces out leaves nothing to see and is still not
+reported; Oche can add it by hand.
+
 Scoring delay (2026-11-06). OcheCore 0.1.6 on the installed board, speed
 `very_high` (30 Hz), waited 1.0 s of stillness at every speed. Polling the
 snapshot's `motion` flag every 50 ms and following `/api/v1/events` from the LAN,

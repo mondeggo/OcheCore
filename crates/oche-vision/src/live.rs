@@ -644,9 +644,18 @@ impl Detector {
         }
         let arrivals = changes.iter().filter(|c| c.arrival_score > 0.0).count();
         if arrivals * 2 > changes.len() {
-            if self.scene_empty && occupied == Some(false) {
-                // Nothing landed: the empty board only looks different, as when
-                // exposure settles after the cameras open.
+            let impact = fuse_changes(&mut changes, &settings);
+            // The scoring cells still look empty: either nothing landed (the
+            // empty board only looks different, as when exposure settles after
+            // the cameras open) or the visit's first dart missed the board,
+            // where no cell looks. A miss shows as dart lines that meet off the
+            // board; lines that do not meet are not enough to tell.
+            let off_board = self.board.is_some_and(|board| {
+                impact
+                    .as_ref()
+                    .is_ok_and(|impact| impact.point.radius() > board.double_outer)
+            });
+            if self.scene_empty && occupied == Some(false) && !off_board {
                 self.empty = Some(reference);
                 return Some(Event::Dismissed {
                     timestamp,
@@ -654,7 +663,6 @@ impl Detector {
                     occupancy: occupancy.unwrap_or_default(),
                 });
             }
-            let impact = fuse_changes(&mut changes, &settings);
             let started = Instant::now();
             let tips = fuse_tips(&changes, &impact, &settings);
             let tip_micros = changes.iter().map(|c| c.tip_micros).sum::<u64>()
@@ -1641,6 +1649,53 @@ mod tests {
                 if occupancy.iter().all(|(_, area)| *area == 0.0)),
             "with it, the board is still empty"
         );
+    }
+
+    #[test]
+    fn a_first_dart_off_the_board_is_a_dart_not_a_change_of_light() {
+        use crate::occupancy::tests::board_frame;
+        let board = BoardDimensions::wdf();
+        let empty = board_frame(&board, 1.0);
+        // A dart in the surround, beyond the double (2 mm per pixel, the bull at
+        // (100, 100)): its tip at 233 mm, each camera seeing it from its own side.
+        let dart = |flight: (f64, f64)| {
+            let mut image = empty.clone();
+            let tip = (185.0, 20.0);
+            for step in 0..=200 {
+                let t = f64::from(step) / 200.0;
+                let (x, y) = (
+                    tip.0 + (flight.0 - tip.0) * t,
+                    tip.1 + (flight.1 - tip.1) * t,
+                );
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        let (px, py) = (
+                            (x.round() as i64 + dx) as usize,
+                            (y.round() as i64 + dy) as usize,
+                        );
+                        image.data[py * image.width + px] = 240;
+                    }
+                }
+            }
+            image
+        };
+        let (one, two) = (dart((195.0, 60.0)), dart((150.0, 5.0)));
+        let mut detector = board_detector(true);
+        let mut t = 0.0;
+        let mut events = feed(&mut detector, &mut t, &empty, 2.0);
+        for _ in 0..20 {
+            events.extend(detector.push(1, t, one.clone()));
+            events.extend(detector.push(2, t, two.clone()));
+            t += 0.1;
+        }
+        let [Event::Baseline { .. }, Event::Arrival { impact, .. }] = events.as_slice() else {
+            panic!(
+                "expected a baseline and an arrival, got {} events",
+                events.len()
+            );
+        };
+        let point = impact.as_ref().expect("the lines meet at the tip").point;
+        assert!(point.radius() > board.double_outer, "{point:?}");
     }
 
     #[test]
