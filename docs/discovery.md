@@ -404,6 +404,18 @@ only when most cameras see something, as the empty-board decision after a
 takeout already did with pixel counts; those frames then gave the empty board,
 and the afternoon's recorded throws were unchanged.
 
+Second look at views that disagree (2026-12-26). A dart in the double 8 came
+out uncertain live ("cameras disagree", 13.9 sigma; camera 3 changed 722 px with
+a poor shaft fit), yet its saved pictures replay to D8 at (-150.2, -73.8) mm
+against the correction's (-150.7, -72.7). The saved "after" pictures are taken
+when the dart is reported, a little later than the frames it was judged on, and
+in camera 3 the tip is behind the dart's own flight. A dart a camera sees small
+can move too few pixels to count as motion, so the scene settles while it still
+swings there. When the views disagree, the detector now restores the previous
+scene and judges the dart once more after the still time on fresh frames; only
+then is it reported uncertain. That adds the still time (0.3 s at very_high) to
+uncertain darts only.
+
 Scoring delay (2026-11-06). OcheCore 0.1.6 on the installed board, speed
 `very_high` (30 Hz), waited 1.0 s of stillness at every speed. Polling the
 snapshot's `motion` flag every 50 ms and following `/api/v1/events` from the LAN,

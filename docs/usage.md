@@ -201,8 +201,9 @@ setup** leads back to Settings.
      clicks on the board inject throws.
      To put a dart right, click it in the visit strip, then click where it really
      is on the board. With a mouse, a loupe beside the pointer shows that spot in
-     each calibrated camera's picture, with a cross where the dart's tip goes: the
-     tip touches the board, so it sits under the cross in every camera at once.
+     each calibrated camera's own picture (not flattened), with a pink cross where
+     the dart's tip goes: the tip touches the board, so it sits under the cross in
+     every camera at once. The mouse wheel zooms the loupe.
 - **Debug** (`/debug/`): service commands, demo throws, the saved configuration
   as config keys, and the raw event log. The Visit panel switches between the
   board and **Cameras**: a still picture from each camera, retaken only after a

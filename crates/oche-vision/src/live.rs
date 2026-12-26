@@ -319,6 +319,8 @@ pub struct Detector {
     waiting: Option<Waiting>,
     /// When to judge the still scene again while waiting.
     rejudge_at: Option<f64>,
+    /// The settled scene's dart was judged once already and the views disagreed.
+    retried: bool,
 }
 
 /// Why the detector has no empty board to compare with.
@@ -435,6 +437,7 @@ impl Detector {
             board: None,
             waiting: None,
             rejudge_at: None,
+            retried: false,
         }
     }
 
@@ -699,6 +702,20 @@ impl Detector {
         let arrivals = changes.iter().filter(|c| c.arrival_score > 0.0).count();
         if arrivals * 2 > changes.len() {
             let impact = fuse_changes(&mut changes, &settings);
+            // Views that disagree are looked at once more on fresh frames: a
+            // dart a camera sees small moves too few pixels to count as motion,
+            // so the scene can settle while it still swings in that view.
+            if impact.is_err() && !self.retried {
+                self.retried = true;
+                self.reference = Some(before);
+                self.settled = false;
+                for camera in &mut self.cameras {
+                    camera.still_since = None;
+                    camera.recent.clear();
+                }
+                return None;
+            }
+            self.retried = false;
             // The scoring cells still look empty: either nothing landed (the
             // empty board only looks different, as when exposure settles after
             // the cameras open) or the visit's first dart missed the board,
@@ -1483,7 +1500,8 @@ mod tests {
         let mut first_1 = empty.clone();
         striped_flight(&mut first_1, 88, 103, 0);
         let first_2 = frame(&[((30.0, 160.0), (60.0, 190.0))]);
-        for _ in 0..20 {
+        // Long enough for a second look at a dart the views disagree on.
+        for _ in 0..30 {
             let _ = detector.push(1, t, first_1.clone());
             let _ = detector.push(2, t, first_2.clone());
             t += 0.1;
@@ -1496,7 +1514,7 @@ mod tests {
             second_2.data[y * 200 + x] = 20;
         }
         let mut events = Vec::new();
-        let end = t + 2.0;
+        let end = t + 3.0;
         while t < end {
             events.extend(detector.push(1, t, second_1.clone()));
             events.extend(detector.push(2, t, second_2.clone()));
@@ -1779,7 +1797,8 @@ mod tests {
             let mut detector = board_detector(check);
             let mut t = 0.0;
             let mut events = feed(&mut detector, &mut t, &before, 2.0);
-            events.extend(feed(&mut detector, &mut t, &after, 2.0));
+            // Long enough for a second look at a change the views disagree on.
+            events.extend(feed(&mut detector, &mut t, &after, 3.0));
             events
         };
         assert!(
@@ -1934,6 +1953,69 @@ mod tests {
             "{} events",
             seen.len()
         );
+    }
+
+    #[test]
+    fn views_that_disagree_are_judged_again_on_fresh_frames() {
+        use crate::occupancy::tests::{Scaled, board_frame};
+        let empty = board_frame(&BoardDimensions::wdf(), 1.0);
+        let draw = |from: (f64, f64), to: (f64, f64)| {
+            let mut image = empty.clone();
+            for step in 0..=400 {
+                let t = f64::from(step) / 400.0;
+                let (x, y) = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        let (px, py) = (
+                            (x.round() as i64 + dx) as usize,
+                            (y.round() as i64 + dy) as usize,
+                        );
+                        image.data[py * image.width + px] = 240;
+                    }
+                }
+            }
+            image
+        };
+        // A dart with its tip at (40, 40) mm, seen by three cameras; camera 3
+        // first sees it somewhere else, as a swinging dart blurs, then right.
+        let tip = (120.0, 80.0);
+        let views = [
+            draw(tip, (150.0, 60.0)),
+            draw(tip, (90.0, 45.0)),
+            draw(tip, (125.0, 40.0)),
+        ];
+        let swinging = draw((60.0, 120.0), (80.0, 150.0));
+        let mut detector = Detector::new(
+            (1..=3)
+                .map(|slot| (slot, Some(Box::new(Scaled) as Box<dyn LineMapper>)))
+                .collect(),
+            Settings::default(),
+        );
+        let mut events = Vec::new();
+        let mut t = 0.0;
+        let mut feed_all = |frames: [&GrayImage; 3], seconds: f64, events: &mut Vec<Event>| {
+            for _ in 0..(seconds * 10.0) as usize {
+                for (slot, frame) in (1..=3).zip(frames) {
+                    events.extend(detector.push(slot, t, frame.clone()));
+                }
+                t += 0.1;
+            }
+        };
+        feed_all([&empty, &empty, &empty], 2.0, &mut events);
+        feed_all([&views[0], &views[1], &swinging], 1.5, &mut events);
+        feed_all([&views[0], &views[1], &views[2]], 1.5, &mut events);
+        let arrivals: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Arrival { impact, .. } => Some(impact),
+                _ => None,
+            })
+            .collect();
+        let [impact] = arrivals.as_slice() else {
+            panic!("expected one arrival, got {}", arrivals.len());
+        };
+        let point = impact.as_ref().expect("the second look agrees").point;
+        assert!((point.x - 40.0).hypot(point.y - 40.0) < 4.0, "{point:?}");
     }
 
     #[test]
