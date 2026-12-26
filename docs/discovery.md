@@ -394,6 +394,16 @@ written after the event and no longer synced to the card, and a correction's
 pictures are written on their own thread. An arrival then took 52-58 ms on the
 desktop (about 100 ms with two darts already in), against 140-185 ms in 0.1.20.
 
+One camera's drift kept the board "not empty" (2026-12-26). On 0.1.22, after
+the darts were pulled, the board stayed "clear the board" through a restart.
+On the empty board, camera 2 measured 151 mm² against 0 for the others: the dark
+line of a radial wire in an outer single, a few pixels from where its
+calibration (a day old) put it, as if the board or the camera had moved a
+little. The first still scene and a takeout now count the board as occupied
+only when most cameras see something, as the empty-board decision after a
+takeout already did with pixel counts; those frames then gave the empty board,
+and the afternoon's recorded throws were unchanged.
+
 Scoring delay (2026-11-06). OcheCore 0.1.6 on the installed board, speed
 `very_high` (30 Hz), waited 1.0 s of stillness at every speed. Polling the
 snapshot's `motion` flag every 50 ms and following `/api/v1/events` from the LAN,

@@ -628,9 +628,15 @@ impl Detector {
                 .collect()
         });
         let limit = settings.occupancy.occupied_mm2;
-        let occupied = occupancy
-            .as_ref()
-            .map(|o| o.iter().any(|(_, area)| *area > limit));
+        // Most cameras decide, as for an empty board after a takeout: a dart left
+        // in the board shows in most views, while one camera alone that sees
+        // something is usually a wire its calibration has drifted from (the
+        // board or the camera moved a little), which would otherwise keep the
+        // board "not empty" until a recalibration.
+        let occupied = occupancy.as_ref().map(|o| {
+            let seeing = o.iter().filter(|(_, area)| *area > limit).count();
+            seeing * 2 > o.len()
+        });
         if self.reference.is_none() && occupied == Some(true) {
             // Darts left in the board (or a hand) must not become part of the
             // empty board, or they would never be counted or taken out.
@@ -1883,6 +1889,51 @@ mod tests {
         };
         let point = impact.as_ref().expect("the lines meet at the tip").point;
         assert!(point.radius() > board.double_outer, "{point:?}");
+    }
+
+    #[test]
+    fn one_camera_seeing_something_does_not_keep_the_board_from_being_empty() {
+        use crate::occupancy::tests::{Scaled, board_frame};
+        let empty = board_frame(&BoardDimensions::wdf(), 1.0);
+        // Camera 1 sees a mark that stands out from the cells it covers, as a
+        // wire its calibration drifted from would leave; cameras 2 and 3 see
+        // the board empty.
+        let mut marked = empty.clone();
+        for y in 60..66 {
+            for x in 118..140 {
+                marked.data[y * marked.width + x] = 120;
+            }
+        }
+        let run = |frames: [&GrayImage; 3]| {
+            let mut detector = Detector::new(
+                (1..=3)
+                    .map(|slot| (slot, Some(Box::new(Scaled) as Box<dyn LineMapper>)))
+                    .collect(),
+                Settings::default(),
+            )
+            .check_occupancy(BoardDimensions::wdf());
+            let mut events = Vec::new();
+            let mut t = 0.0;
+            for _ in 0..30 {
+                for (slot, frame) in (1..=3).zip(frames) {
+                    events.extend(detector.push(slot, t, frame.clone()));
+                }
+                t += 0.1;
+            }
+            events
+        };
+        assert!(matches!(
+            run([&marked, &empty, &empty]).as_slice(),
+            [Event::Baseline { .. }]
+        ));
+        // Seen by most cameras, it is something on the board.
+        let seen = run([&marked, &marked, &empty]);
+        assert!(
+            matches!(seen.first(), Some(Event::NotEmpty { .. }))
+                && !seen.iter().any(|e| matches!(e, Event::Baseline { .. })),
+            "{} events",
+            seen.len()
+        );
     }
 
     #[test]
