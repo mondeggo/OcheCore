@@ -51,7 +51,7 @@ const CAMERA_FIELDS: [&str; 7] = [
     "exposure",
     "hint",
 ];
-/// Manual exposure presets in 100 µs units; "auto" lets OcheCore tune exposure and gain.
+/// Manual exposure presets in the camera's units (100 µs by UVC); "auto" lets OcheCore tune exposure and gain.
 const EXPOSURES: [&str; 8] = ["auto", "50", "75", "100", "150", "200", "300", "500"];
 const CAMERA_START: usize = DART_START + 3;
 

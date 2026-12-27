@@ -209,8 +209,10 @@ and compatibility claims; it does not gate the native control foundation.
   frames due for analysis, directly to luminance (9.5 ms per 1280x720 frame on
   a Pi 4 core against 21.5 ms for RGB plus conversion, measured 2026-10-30), and
   hand them over through a bounded queue that drops when full. Without a
-  configured exposure, a capture thread first fixes exposure and gain
-  (`oche-capture::tune`, about 1 s) and reports the camera streaming only then;
+  configured exposure, a capture thread lets the camera's automatics run for
+  1.5 s, then fixes exposure and gain (`oche-capture::tune`, a few tenths of a
+  second more) and reports the camera streaming only then; the log names the
+  setting and warns when the room is too dark for it;
   it tunes again when the board stays far brighter or darker for 3 s, as when a
   light is switched. Detection speed
   presets map to 3/5/10/15/30 analyses per second per camera; the default 10 is

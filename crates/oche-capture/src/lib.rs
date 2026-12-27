@@ -25,7 +25,7 @@ pub struct CameraSpec {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// Manual exposure in 100 µs units; `None` lets [`tune`] choose exposure and gain.
+    /// Manual exposure in the camera's units (100 µs by UVC, 50 µs on the OV2710); `None` lets [`tune`] choose exposure and gain.
     pub exposure: Option<u32>,
     pub analysis_hz: u32,
 }
@@ -357,36 +357,51 @@ fn stream(spec: &CameraSpec, shared: &Shared, samples: &SyncSender<Sample>) -> R
                     2 => 60,
                     _ => 0,
                 });
+            let unit_us = usb_id(&spec.device).map_or(100, |(vendor, product)| {
+                tune::exposure_unit_us(vendor, product)
+            });
             Some(tune::Limits {
                 exposure,
                 gain,
                 fps: spec.fps,
                 mains_hz,
+                unit_us,
             })
         }
         _ => None,
     };
     let manual = limits.is_some() || spec.exposure.is_some();
-    let mut tuned = manual && set_menu(CtrlId::ExposureAuto, 1);
-    if tuned {
+    let by_hand = || {
+        let ok = set_menu(CtrlId::ExposureAuto, 1);
         // A fixed frame rate: the camera must not lengthen frames in the dark.
         set(CtrlId::ExposureAutoPriority, &|v| {
             if let Some(on) = v.try_mut::<bool>() {
                 *on = false;
             }
         });
-        if let Some(exposure) = spec.exposure {
-            set_int(CtrlId::ExposureAbsolute, exposure as i32);
-            tuned = false;
-        }
-    } else {
-        set_menu(CtrlId::ExposureAuto, 3); // aperture priority (the camera's own)
+        ok
+    };
+    let mut tuned = manual && by_hand();
+    if let (true, Some(exposure)) = (tuned, spec.exposure) {
+        set_int(CtrlId::ExposureAbsolute, exposure as i32);
+        tuned = false;
     }
     let limits = limits.filter(|_| tuned);
+    if spec.exposure.is_none() {
+        // The camera's own, until (and unless) the search takes over.
+        set_menu(CtrlId::ExposureAuto, 3); // aperture priority
+    }
+    let sharpening = device
+        .control(CtrlId::Sharpness)
+        .ok()
+        .map(|c| ((c.min() as i32, c.max() as i32), c.default() as i32));
     let apply = |setting: tune::Setting| {
         set_int(CtrlId::ExposureAbsolute, setting.exposure);
         set_int(CtrlId::Gain, setting.gain);
     };
+    // Frames the camera's own automatics run before a search, so that its
+    // white balance settles; see `tune`.
+    let own_frames = (f64::from(spec.fps) * tune::SETTLE_SECONDS).ceil() as u32;
     set(CtrlId::AutoWhiteBalance, &|v| {
         if let Some(on) = v.try_mut::<bool>() {
             *on = true;
@@ -394,9 +409,8 @@ fn stream(spec: &CameraSpec, shared: &Shared, samples: &SyncSender<Sample>) -> R
     });
 
     let mut tuner = limits.map(tune::Tuner::new);
-    if let Some(tuner) = &tuner {
-        apply(tuner.trying());
-    }
+    // Frames left to the camera's own automatics before the search.
+    let mut own = if tuner.is_some() { own_frames } else { 0 };
     // Frames still showing the previous setting after a change.
     let mut settling = SETTLE_FRAMES;
     // Since when the board has looked far brighter or darker than tuned.
@@ -424,6 +438,17 @@ fn stream(spec: &CameraSpec, shared: &Shared, samples: &SyncSender<Sample>) -> R
             latest.extend_from_slice(jpeg);
         }
         let fps = pacer.frame(timestamp);
+        if own > 0 {
+            own -= 1;
+            if own == 0
+                && let Some(search) = &tuner
+            {
+                by_hand();
+                apply(search.trying());
+                settling = SETTLE_FRAMES;
+            }
+            continue;
+        }
         if settling > 0 {
             settling -= 1;
             continue;
@@ -438,13 +463,29 @@ fn stream(spec: &CameraSpec, shared: &Shared, samples: &SyncSender<Sample>) -> R
                 continue;
             };
             match search.measured(seen) {
-                Some(kept) => {
-                    apply(kept);
+                Some(tune::Tuned { setting, light }) => {
+                    apply(setting);
+                    let limits = limits.unwrap_or_else(|| unreachable!("searching needs limits"));
+                    if let Some((range, default)) = sharpening {
+                        set_int(
+                            CtrlId::Sharpness,
+                            tune::sharpness(setting.gain, limits.gain, range, default),
+                        );
+                    }
                     eprintln!(
-                        "Camera {}: exposure {:.1} ms, gain {}",
+                        "Camera {}: exposure {:.1} ms, gain {} of {}, brightness {:.0}{}",
                         spec.slot,
-                        f64::from(kept.exposure) / 10.0,
-                        kept.gain
+                        f64::from(setting.exposure) * f64::from(limits.unit_us) / 1000.0,
+                        setting.gain,
+                        limits.gain.1,
+                        seen.mean,
+                        match light {
+                            tune::Light::Fine => "",
+                            tune::Light::TooDark => {
+                                "; still dark at the longest exposure and the highest gain: more light on the board helps"
+                            }
+                            tune::Light::TooBright => "; still bright at the shortest exposure",
+                        }
                     );
                     tuner = None;
                 }
@@ -469,11 +510,11 @@ fn stream(spec: &CameraSpec, shared: &Shared, samples: &SyncSender<Sample>) -> R
                         .is_some_and(|seen| tune::drifted(seen.mean));
                     drifting = far.then(|| drifting.unwrap_or(timestamp));
                     if drifting.is_some_and(|since| timestamp - since >= tune::DRIFT_SECONDS) {
-                        let search = tune::Tuner::new(limits);
-                        apply(search.trying());
-                        tuner = Some(search);
+                        // The camera's own automatics first, for its white balance.
+                        set_menu(CtrlId::ExposureAuto, 3);
+                        tuner = Some(tune::Tuner::new(limits));
+                        own = own_frames;
                         drifting = None;
-                        settling = SETTLE_FRAMES;
                         continue;
                     }
                 }
@@ -489,6 +530,20 @@ fn stream(spec: &CameraSpec, shared: &Shared, samples: &SyncSender<Sample>) -> R
         }
     }
     Ok(())
+}
+
+/// A camera's USB vendor and product, from sysfs.
+#[cfg(target_os = "linux")]
+fn usb_id(device: &str) -> Option<(u16, u16)> {
+    let node = std::fs::canonicalize(device).ok()?;
+    let name = node.file_name()?.to_str()?;
+    let interface = std::fs::canonicalize(format!("/sys/class/video4linux/{name}/device")).ok()?;
+    let usb = interface.parent()?;
+    let read = |file: &str| {
+        let text = std::fs::read_to_string(usb.join(file)).ok()?;
+        u16::from_str_radix(text.trim(), 16).ok()
+    };
+    Some((read("idVendor")?, read("idProduct")?))
 }
 
 /// Frames skipped after a change of exposure or gain, which a camera applies

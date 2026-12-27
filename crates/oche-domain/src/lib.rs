@@ -158,7 +158,7 @@ pub struct CameraConfig {
     pub height: u32,
     pub fps: u32,
     pub rotation: u16,
-    /// Manual exposure in units of 100 µs; `None` lets OcheCore fix exposure and
+    /// Manual exposure in the camera's units (100 µs by UVC, 50 µs on the HBV OV2710); `None` lets OcheCore fix exposure and
     /// gain when the camera starts. Detection compares frames, so a fixed
     /// exposure avoids false changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -263,7 +263,10 @@ impl Config {
                 return Err("camera rotation must be 0, 90, 180, or 270".into());
             }
             if camera.exposure.is_some_and(|e| !(2..=10_000).contains(&e)) {
-                return Err("camera exposure must be auto or 2–10000 (100 µs units)".into());
+                return Err(
+                    "camera exposure must be auto or 2–10000 (the camera's units, usually 100 µs)"
+                        .into(),
+                );
             }
             // Not bounded by the resolution: changing the resolution must not make
             // an otherwise valid configuration unsavable.

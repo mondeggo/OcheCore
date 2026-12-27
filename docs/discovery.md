@@ -528,3 +528,27 @@ noise, a third more signal per grey level of noise. OcheCore now fixes such a
 setting itself when a camera starts (`oche-capture::tune`), which also stops the
 picture changing when someone walks by. The Autodarts client exposes exposure,
 gain, brightness and contrast as settings but shows no automatic search.
+
+Correction and follow-up (2026-12-27). The cameras are HBV OV2710 (USB
+0bdc:2710), whose exposure unit is 50 µs, not the 100 µs of UVC (found by
+IteraThor's SUIT; confirmed here: 650 still streams 30 FPS). The exposures in
+the table above are therefore 5, 10 and 15 ms. At gain 0 the white sisal clips
+in the sensor at an output of 127 from 12.5 ms on (p97 of the middle: 92 at 5 ms,
+111 at 7.5 ms, 125 at 10 ms, 127 beyond). At 30 ms without gain the middle reads
+85 with noise 1.1; with gain 16, 110 with noise 1.3, against 110 and 2.4 for the
+cameras' own setting, which also clips the whites (p97 250). Frame-mean
+variation at 1 ms and gain 128 was 0.003 (SUIT treats 0.03 as flicker), so this
+room's light does not flicker; OcheCore still keeps whole 10 ms cycles. Camera
+sharpness 40, 20 and 0 (at 15 ms, gain 32) gave noise 1.9, 1.5 and 1.05, but at
+0 the wires and dart tips blur visibly; sharpness is lowered one step only past
+half the gain range (AutoGlow 2's rule).
+
+SUIT calibrates these cameras differently: the longest exposure that keeps the
+white sisal at 92 % of the sensor ceiling, then digital gain to white 232,
+which matches the cameras and keeps the whites unclipped. In this room that
+means about 8.5 ms and twice the gain, for the same noise as the cameras' own
+setting in the dark segments, where darts are hardest to see; OcheCore keeps
+the longer exposure. SUIT also raises the cameras' MJPEG quality through a
+vendor extension unit (writes to camera RAM at firmware-specific addresses);
+not adopted.
+
