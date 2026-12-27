@@ -40,7 +40,16 @@ struct Shared {
     status: Mutex<CameraStatus>,
     latest_jpeg: Mutex<Option<Vec<u8>>>,
     stop: AtomicBool,
+    /// When the last frame arrived, while the camera streams.
+    last_frame: Mutex<Option<Instant>>,
 }
+
+/// A streaming camera silent this long has stopped: it is reported as an error,
+/// so the board goes on with the others (see [`Camera::status`]).
+pub const SILENT: Duration = Duration::from_secs(2);
+/// How long a restart waits for a capture thread before leaving it behind: a
+/// camera that hangs inside the driver never returns from its read.
+const JOIN_WAIT: Duration = Duration::from_secs(1);
 
 /// A running capture thread; stops and joins on drop.
 pub struct Camera {
@@ -60,6 +69,7 @@ impl Camera {
             }),
             latest_jpeg: Mutex::new(None),
             stop: AtomicBool::new(false),
+            last_frame: Mutex::new(None),
         });
         let thread = {
             let (spec, shared) = (spec.clone(), shared.clone());
@@ -83,7 +93,8 @@ impl Camera {
     }
 
     pub fn status(&self) -> CameraStatus {
-        self.shared
+        let mut status = self
+            .shared
             .status
             .lock()
             .map(|s| s.clone())
@@ -92,7 +103,21 @@ impl Camera {
                 state: CameraState::Error,
                 fps: 0.0,
                 error: Some("status unavailable".into()),
-            })
+            });
+        // A camera stuck inside the driver cannot report it itself.
+        let silent = self
+            .shared
+            .last_frame
+            .lock()
+            .ok()
+            .and_then(|last| *last)
+            .is_some_and(|last| last.elapsed() > SILENT);
+        if status.state == CameraState::Streaming && silent {
+            status.state = CameraState::Error;
+            status.fps = 0.0;
+            status.error = Some("no picture for 2 s: the camera stopped sending".into());
+        }
+        status
     }
 
     pub fn latest_jpeg(&self) -> Option<Vec<u8>> {
@@ -129,7 +154,22 @@ impl Drop for Camera {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            // A thread stuck in the driver is left behind rather than joined, or
+            // the restart that drops it would hang with it; it ends on its own
+            // once the read returns and it sees the stop flag.
+            let deadline = Instant::now() + JOIN_WAIT;
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            } else {
+                eprintln!(
+                    "Camera {} did not stop within {} s; leaving its capture thread behind",
+                    self.spec.slot,
+                    JOIN_WAIT.as_secs()
+                );
+            }
         }
     }
 }
@@ -308,6 +348,9 @@ fn stream(spec: &CameraSpec, shared: &Shared, samples: &SyncSender<Sample>) -> R
     }
     while !shared.stop.load(Ordering::Relaxed) {
         let buffer = stream.next().map_err(|e| format!("capture stopped: {e}"))?;
+        if let Ok(mut last) = shared.last_frame.lock() {
+            *last = Some(Instant::now());
+        }
         let buffer = buffer.lock();
         let timestamp = buffer.timestamp::<Duration>().as_secs_f64();
         let jpeg: &[u8] = buffer.as_ref();

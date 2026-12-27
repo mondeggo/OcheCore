@@ -266,7 +266,26 @@ async fn configure(
     body: Result<Json<ConfigChange>, JsonRejection>,
 ) -> Result<Json<Snapshot>, Failure> {
     let change = payload(body)?;
-    service.access(move |e| e.configure(change)).await.map(Json)
+    // The file is synced to the disk without holding the engine, so the
+    // detector never waits for a slow card in the middle of a visit.
+    let pending = match service.access(move |e| e.prepare_configure(change)).await? {
+        oche_engine::Configure::Unchanged(snapshot) => return Ok(Json(*snapshot)),
+        oche_engine::Configure::Save(pending) => pending,
+    };
+    let (writer, candidate) = (pending.writer.clone(), pending.candidate.clone());
+    tokio::task::spawn_blocking(move || writer.save(&candidate))
+        .await
+        .map_err(|_| Failure(error("internal_error", "saving the configuration failed")))?
+        .map_err(|e| {
+            Failure(error(
+                "storage_error",
+                format!("configuration was not applied: {e:#}"),
+            ))
+        })?;
+    service
+        .access(move |e| e.commit_configure(pending))
+        .await
+        .map(Json)
 }
 
 async fn history(State(service): State<Service>) -> Result<Json<Vec<NativeEvent>>, Failure> {

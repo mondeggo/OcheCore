@@ -107,21 +107,16 @@ impl Store {
     }
 
     pub fn save(&self, config: &Config) -> Result<()> {
-        config.validate().map_err(anyhow::Error::msg)?;
-        let parent = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        temp.write_all(toml::to_string_pretty(config)?.as_bytes())?;
-        temp.as_file().sync_all()?;
-        temp.persist(&self.path)
-            .context("atomically replace configuration")?;
-        File::open(parent)?
-            .sync_all()
-            .context("sync configuration directory")?;
-        Ok(())
+        self.writer().save(config)
+    }
+
+    /// Saves this store's configuration without the store itself, so a
+    /// change can be written without holding the engine (see
+    /// [`crate::Engine::prepare_configure`]).
+    pub fn writer(&self) -> ConfigWriter {
+        ConfigWriter {
+            path: self.path.clone(),
+        }
     }
 
     /// `board.toml` keeps its accuracy counter in `board.accuracy.json`.
@@ -178,6 +173,32 @@ impl Store {
             }
             _ => Ok(()),
         }
+    }
+}
+
+/// Writes a configuration file atomically and durably; see [`Store::writer`].
+#[derive(Debug, Clone)]
+pub struct ConfigWriter {
+    path: PathBuf,
+}
+
+impl ConfigWriter {
+    pub fn save(&self, config: &Config) -> Result<()> {
+        config.validate().map_err(anyhow::Error::msg)?;
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(toml::to_string_pretty(config)?.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(&self.path)
+            .context("atomically replace configuration")?;
+        File::open(parent)?
+            .sync_all()
+            .context("sync configuration directory")?;
+        Ok(())
     }
 }
 

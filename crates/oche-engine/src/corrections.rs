@@ -125,6 +125,18 @@ pub fn save(debug: &Path, correction: &Correction, keep: usize) -> std::io::Resu
 
 /// Keeps the newest `keep` entries; names start with the time.
 fn trim(debug: &Path, keep: usize) -> std::io::Result<()> {
+    // Folders left half-written (a shutdown or a full disk while saving) are
+    // removed once they are clearly not being written any more.
+    for stale in fs::read_dir(debug)?.filter_map(Result::ok).filter(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with('.') && n.ends_with(".partial"))
+            && e.metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > STALE_PARTIAL))
+    }) {
+        let _ = fs::remove_dir_all(stale.path());
+    }
     let mut entries: Vec<PathBuf> = fs::read_dir(debug)?
         .filter_map(Result::ok)
         .map(|e| e.path())
@@ -140,10 +152,17 @@ fn trim(debug: &Path, keep: usize) -> std::io::Result<()> {
     }
     entries.sort();
     for old in &entries[..entries.len() - keep] {
-        fs::remove_dir_all(old)?;
+        // Another save trimming at the same time may have removed it already.
+        match fs::remove_dir_all(old) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
     }
     Ok(())
 }
+
+/// A half-written correction folder this old is not being written any more.
+const STALE_PARTIAL: std::time::Duration = std::time::Duration::from_secs(600);
 
 #[cfg(test)]
 mod tests {
@@ -168,5 +187,19 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["200-dart1-S1-to-S2", "300-dart1-S1-to-S2", "notes"]);
+    }
+
+    #[test]
+    fn half_written_entries_are_cleaned_up_once_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join(".400-dart1-S1-to-S2.partial");
+        let stale = dir.path().join(".300-dart1-S1-to-S2.partial");
+        fs::create_dir(&fresh).unwrap();
+        fs::create_dir(&stale).unwrap();
+        let old = std::time::SystemTime::now() - STALE_PARTIAL - std::time::Duration::from_secs(60);
+        fs::File::open(&stale).unwrap().set_modified(old).unwrap();
+        trim(dir.path(), 5).unwrap();
+        // One being written now is left alone.
+        assert!(fresh.exists() && !stale.exists());
     }
 }

@@ -14,6 +14,21 @@ use std::{
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+/// What [`Engine::prepare_configure`] found.
+pub enum Configure {
+    /// Nothing changes; the current snapshot.
+    Unchanged(Box<Snapshot>),
+    /// Save `candidate` with `writer`, then commit it.
+    Save(Box<PendingConfig>),
+}
+
+/// A configuration change waiting to be saved and committed.
+pub struct PendingConfig {
+    base: Config,
+    pub candidate: Config,
+    pub writer: storage::ConfigWriter,
+}
+
 pub struct Engine {
     config: Config,
     store: storage::Store,
@@ -445,6 +460,57 @@ impl Engine {
         Ok(self.snapshot())
     }
 
+    /// The first step of a configuration change made without holding the
+    /// engine while the disk syncs: checks the change and returns the new
+    /// configuration with a writer for it, or the snapshot when nothing
+    /// changes. The caller saves it, then hands it to
+    /// [`Self::commit_configure`].
+    pub fn prepare_configure(&self, change: ConfigChange) -> Result<Configure, ApiError> {
+        if change
+            .expected_revision
+            .is_some_and(|revision| revision != self.revision)
+        {
+            return Err(error(
+                "conflict",
+                "state changed while editing; refresh and try again",
+            ));
+        }
+        if self.listener_fixed && change.key.starts_with("server.") {
+            return Err(error(
+                "invalid_request",
+                "the listen address is set by the container's port mapping (OCHECORE_BIND and OCHECORE_PORT); server.bind and server.port cannot be changed here",
+            ));
+        }
+        let candidate = self
+            .config
+            .changed(&change)
+            .map_err(|e| error("invalid_request", e))?;
+        if candidate == self.config {
+            return Ok(Configure::Unchanged(Box::new(self.snapshot())));
+        }
+        Ok(Configure::Save(Box::new(PendingConfig {
+            base: self.config.clone(),
+            candidate,
+            writer: self.store.writer(),
+        })))
+    }
+
+    /// Applies a configuration saved by the caller, unless the configuration
+    /// changed meanwhile (then it is a conflict, and the caller's file is
+    /// replaced again with the current configuration).
+    pub fn commit_configure(&mut self, pending: Box<PendingConfig>) -> Result<Snapshot, ApiError> {
+        if pending.base != self.config {
+            let _ = self.store.save(&self.config);
+            return Err(error(
+                "conflict",
+                "the configuration changed meanwhile; refresh and try again",
+            ));
+        }
+        self.config = pending.candidate;
+        self.publish("config_changed");
+        Ok(self.snapshot())
+    }
+
     /// Applies a detector observation to the visit. Ignored unless running live.
     pub fn observe(&mut self, observation: Observation) {
         self.observe_with(observation, None);
@@ -674,6 +740,35 @@ mod tests {
         let config = store.initialize().unwrap();
         let engine = Engine::new(config, store, mode, "127.0.0.1:5180".into());
         (dir, engine)
+    }
+
+    #[test]
+    fn a_configuration_saved_outside_the_engine_is_committed_unless_it_changed() {
+        let (_dir, mut e) = engine(Mode::Demo);
+        let change = |value: &str| ConfigChange {
+            key: "detection.speed".into(),
+            value: value.into(),
+            expected_revision: None,
+        };
+        let Configure::Save(pending) = e.prepare_configure(change("low")).unwrap() else {
+            panic!("a change to save");
+        };
+        pending.writer.save(&pending.candidate).unwrap();
+        let after = e.commit_configure(pending).unwrap();
+        assert_eq!(after.config.detection.speed.as_str(), "low");
+        assert!(matches!(
+            e.prepare_configure(change("low")).unwrap(),
+            Configure::Unchanged(_)
+        ));
+        // Another change lands between the save and the commit: a conflict, and
+        // the file keeps the configuration that applies.
+        let Configure::Save(pending) = e.prepare_configure(change("high")).unwrap() else {
+            panic!("a change to save");
+        };
+        pending.writer.save(&pending.candidate).unwrap();
+        e.configure(change("very_high")).unwrap();
+        assert_eq!(e.commit_configure(pending).unwrap_err().code, "conflict");
+        assert_eq!(e.snapshot().config.detection.speed.as_str(), "very_high");
     }
 
     #[test]

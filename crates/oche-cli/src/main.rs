@@ -335,11 +335,18 @@ async fn execute(args: Args) -> Result<()> {
                 debug_images,
             )
         });
-        let service = oche_api::Service::shared(engine, pipeline.clone());
+        let service = oche_api::Service::shared(engine.clone(), pipeline.clone());
         let result = oche_api::serve(listener, service, shutdown()).await;
         if let Some(pipeline) = pipeline {
             tokio::task::spawn_blocking(move || pipeline.shutdown()).await?;
         }
+        // Corrections still being written are finished before the daemon exits.
+        tokio::task::spawn_blocking(move || {
+            if let Ok(mut engine) = engine.lock() {
+                engine.finish_saves();
+            }
+        })
+        .await?;
         result?;
         return Ok(());
     }

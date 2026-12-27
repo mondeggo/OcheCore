@@ -139,8 +139,18 @@ impl Pipeline {
             };
             let statuses = {
                 let mut running = self.running.lock().unwrap();
+                // A detector thread that ended (it panicked) while its plan still
+                // stands is started again with the cameras, instead of leaving the
+                // board without detection until the next restart.
+                let detector_died = running
+                    .as_ref()
+                    .and_then(|current| current.detector.as_ref())
+                    .is_some_and(JoinHandle::is_finished);
+                if detector_died {
+                    eprintln!("The detector stopped unexpectedly; starting it again");
+                }
                 match (&plan, running.as_ref()) {
-                    (Some(plan), Some(current)) if current.plan == *plan => {}
+                    (Some(plan), Some(current)) if current.plan == *plan && !detector_died => {}
                     (Some(plan), _) => {
                         *running = None;
                         *running = Some(start(

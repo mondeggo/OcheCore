@@ -300,7 +300,15 @@ struct Camera {
     still_since: Option<f64>,
     latest: f64,
     recent: VecDeque<GrayImage>,
+    /// The last frame seen while moving, for a camera that stops sending before
+    /// it is still again (see [`STALE_SECONDS`]).
+    last: Option<GrayImage>,
 }
+
+/// A camera whose newest frame is this much older than the others' has stopped
+/// sending (unplugged, or stuck in its driver): the scene settles and is judged
+/// with the cameras still sending, so two of three cameras go on scoring.
+pub const STALE_SECONDS: f64 = 1.0;
 
 pub struct Detector {
     settings: Settings,
@@ -429,6 +437,7 @@ impl Detector {
                     still_since: None,
                     latest: f64::NEG_INFINITY,
                     recent: VecDeque::new(),
+                    last: None,
                 })
                 .collect(),
             settled: false,
@@ -494,7 +503,26 @@ impl Detector {
     /// No scene is settled: some camera still sees movement, or the cameras
     /// have not yet been still long enough.
     pub fn in_motion(&self) -> bool {
-        !self.settled
+        // Waiting for a dart's second look is not motion: nothing moved.
+        !self.settled && self.pending.is_none()
+    }
+
+    /// A dart's first look, reported as it was: its scene becomes the reference.
+    fn report_pending(&mut self) -> Option<Event> {
+        let first = self.pending.take()?;
+        self.retried = false;
+        self.reference = Some(first.reference);
+        self.scene_empty = false;
+        for (total, change) in self.visit_pixels.iter_mut().zip(&first.changes) {
+            *total += change.changed_pixels;
+        }
+        Some(Event::Arrival {
+            timestamp: first.timestamp,
+            changes: first.changes,
+            impact: first.impact,
+            tips: first.tips,
+            tip_micros: first.tip_micros,
+        })
     }
 
     /// Take the next still scene as the empty board.
@@ -575,34 +603,28 @@ impl Detector {
             let camera = self.cameras.iter_mut().find(|c| c.slot == slot)?;
             camera.still_since = None;
             camera.recent.clear();
+            camera.last = Some(luma);
             // Something moved while a dart waited for its second look, maybe the
             // next dart or a hand: the first look is reported as it was, and the
             // scene it saw becomes the reference, so no dart is lost or merged.
-            return self.pending.take().map(|first| {
-                self.retried = false;
-                self.reference = Some(first.reference);
-                self.scene_empty = false;
-                for (total, change) in self.visit_pixels.iter_mut().zip(&first.changes) {
-                    *total += change.changed_pixels;
-                }
-                Event::Arrival {
-                    timestamp: first.timestamp,
-                    changes: first.changes,
-                    impact: first.impact,
-                    tips: first.tips,
-                    tip_micros: first.tip_micros,
-                }
-            });
+            return self.report_pending();
         }
         // Without an empty board, a still scene is judged again from time to
         // time: what first read as darts or darkness may have been the
         // cameras still adjusting, and nothing need move for that to pass.
         let rejudge = self.settled && self.rejudge_at.is_some_and(|at| timestamp >= at);
+        let newest = self
+            .cameras
+            .iter()
+            .map(|c| c.latest)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let sending = |c: &Camera| newest - c.latest <= STALE_SECONDS;
         if !rejudge
             && (self.settled
                 || !self.cameras.iter().all(|c| {
-                    c.still_since
-                        .is_some_and(|since| c.latest - since >= settings.min_still_seconds)
+                    !sending(c)
+                        || c.still_since
+                            .is_some_and(|since| c.latest - since >= settings.min_still_seconds)
                 }))
         {
             return None;
@@ -613,7 +635,16 @@ impl Detector {
             let workers: Vec<_> = self
                 .cameras
                 .iter()
-                .map(|c| scope.spawn(move || GrayImage::mean(&c.recent.iter().collect::<Vec<_>>())))
+                .map(|c| {
+                    scope.spawn(move || {
+                        // A camera that stopped sending keeps its last picture.
+                        if c.recent.is_empty() {
+                            c.last.clone()
+                        } else {
+                            GrayImage::mean(&c.recent.iter().collect::<Vec<_>>())
+                        }
+                    })
+                })
                 .collect();
             workers
                 .into_iter()
@@ -715,11 +746,25 @@ impl Detector {
             .iter()
             .all(|c| c.changed_pixels < settings.min_region)
         {
-            return None;
+            // A dart waiting for its second look is never dropped.
+            return self.report_pending();
         }
         if changes.iter().zip(&reference).any(|(c, r)| {
             c.changed_pixels as f64 > settings.disturbance_fraction * r.data.len() as f64
         }) {
+            if let Some(first) = self.report_pending() {
+                return Some(first);
+            }
+            // After a large change, such as the light, the empty board no longer
+            // looks like the board, and every later dart would differ from it
+            // everywhere. The scene now, darts and all, takes its place: new darts
+            // are what differs from it, and whether the board is empty is then
+            // told by the scoring cells, as at a takeout.
+            self.empty = Some(reference);
+            if occupied == Some(false) {
+                self.scene_empty = true;
+                self.visit_pixels = vec![0; self.cameras.len()];
+            }
             return Some(Event::Disturbance { timestamp });
         }
         let arrivals = changes.iter().filter(|c| c.arrival_score > 0.0).count();
@@ -2187,6 +2232,88 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Event::Dismissed { .. }))
         );
+    }
+
+    #[test]
+    fn two_cameras_go_on_when_the_third_stops_sending() {
+        let empty = darts_on_board(&[]);
+        let tip = (120.0, 80.0);
+        let views = [
+            darts_on_board(&[(tip, (150.0, 60.0), 1)]),
+            darts_on_board(&[(tip, (90.0, 45.0), 1)]),
+            darts_on_board(&[(tip, (125.0, 40.0), 1)]),
+        ];
+        let mut detector = three_board_cameras();
+        let mut t = 0.0;
+        let mut events = feed_three(&mut detector, &mut t, [&empty, &empty, &empty], 2.0);
+        // The dart lands; camera 3 sends one frame of it, moving, then nothing more.
+        events.extend(detector.push(3, t, views[2].clone()));
+        for _ in 0..30 {
+            events.extend(detector.push(1, t, views[0].clone()));
+            events.extend(detector.push(2, t, views[1].clone()));
+            t += 0.1;
+        }
+        let impact = events
+            .iter()
+            .find_map(|event| match event {
+                Event::Arrival { impact, .. } => Some(impact),
+                _ => None,
+            })
+            .expect("the dart is reported");
+        let point = impact.as_ref().expect("placed").point;
+        assert!((point.x - 40.0).hypot(point.y - 40.0) < 4.0, "{point:?}");
+    }
+
+    #[test]
+    fn a_change_of_light_with_darts_in_does_not_blind_the_visit() {
+        // The light dims: everything darker, the darts still standing out.
+        let dimmer = |image: GrayImage| GrayImage {
+            data: image.data.iter().map(|p| p.saturating_sub(50)).collect(),
+            ..image
+        };
+        let empty = darts_on_board(&[]);
+        let (first, second) = ((120.0, 80.0), (70.0, 130.0));
+        let one = [
+            darts_on_board(&[(first, (150.0, 60.0), 1)]),
+            darts_on_board(&[(first, (90.0, 45.0), 1)]),
+            darts_on_board(&[(first, (125.0, 40.0), 1)]),
+        ];
+        let lit = one.clone().map(dimmer);
+        let two = [
+            dimmer(darts_on_board(&[
+                (first, (150.0, 60.0), 1),
+                (second, (40.0, 120.0), 1),
+            ])),
+            dimmer(darts_on_board(&[
+                (first, (90.0, 45.0), 1),
+                (second, (60.0, 165.0), 1),
+            ])),
+            dimmer(darts_on_board(&[
+                (first, (125.0, 40.0), 1),
+                (second, (95.0, 150.0), 1),
+            ])),
+        ];
+        let mut detector = three_board_cameras();
+        let mut t = 0.0;
+        feed_three(&mut detector, &mut t, [&empty, &empty, &empty], 2.0);
+        feed_three(&mut detector, &mut t, [&one[0], &one[1], &one[2]], 3.0);
+        // The light changes with the first dart in, then the second dart lands.
+        let lights = feed_three(&mut detector, &mut t, [&lit[0], &lit[1], &lit[2]], 3.0);
+        assert!(
+            lights
+                .iter()
+                .any(|event| matches!(event, Event::Disturbance { .. }))
+        );
+        let after = feed_three(&mut detector, &mut t, [&two[0], &two[1], &two[2]], 3.0);
+        let impact = after
+            .iter()
+            .find_map(|event| match event {
+                Event::Arrival { impact, .. } => Some(impact),
+                _ => None,
+            })
+            .expect("the second dart is reported");
+        let point = impact.as_ref().expect("and placed").point;
+        assert!((point.x - -60.0).hypot(point.y - -60.0) < 5.0, "{point:?}");
     }
 
     #[test]
