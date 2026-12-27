@@ -2082,18 +2082,26 @@ function createPlayView(interactive = false) {
 }
 
 /* Output size of a flattened picture: 470 mm of board at this many px. */
-const FLAT_SIZE = 600;
+const FLAT_SIZE = 720;
+/* Output pixels between the points where the camera mapping is computed
+   exactly; it is smooth, so the pixels between are interpolated. */
+const FLAT_GRID = 8;
 
 /* Warps one camera's frame onto the board plane, face-on with the 20 up,
-   covering the drawn board's -235..235 mm. Resolves to a PNG blob. */
+   covering the drawn board's -235..235 mm. Resolves to a PNG blob.
+   Colours are read between pixels (bilinear), and where the camera sees the
+   board at a slant, so that several of its pixels fall in one output pixel,
+   up to 4x4 points are averaged: picking one pixel there made the picture
+   shimmer with noise and look jagged. */
 async function flattenFrame(blob, calibration) {
   const toImage = invert3(calibration.to_board);
   if (!toImage) return null;
   const bitmap = await createImageBitmap(blob);
-  const source = new OffscreenCanvas(bitmap.width, bitmap.height);
+  const { width, height } = bitmap;
+  const source = new OffscreenCanvas(width, height);
   const sourceContext = source.getContext("2d");
   sourceContext.drawImage(bitmap, 0, 0);
-  const pixels = sourceContext.getImageData(0, 0, bitmap.width, bitmap.height).data;
+  const pixels = sourceContext.getImageData(0, 0, width, height).data;
   const output = new OffscreenCanvas(FLAT_SIZE, FLAT_SIZE);
   const outputContext = output.getContext("2d");
   const flat = outputContext.createImageData(FLAT_SIZE, FLAT_SIZE);
@@ -2101,30 +2109,105 @@ async function flattenFrame(blob, calibration) {
   /* A homography's sign is arbitrary: points in front of the camera share the
      board centre's w sign, whichever it is (as in oche-calibration). */
   const centreW = toImage[2][2];
-  for (let row = 0; row < FLAT_SIZE; row += 1) {
+  /* The camera pixel seen at output position (column, row), or null. */
+  const sourceAt = (column, row) => {
+    const x = column * mmPerPx - 235;
     /* Board y points to the 20; image rows point down. */
-    const y = 235 - (row + 0.5) * mmPerPx;
-    for (let column = 0; column < FLAT_SIZE; column += 1) {
-      const x = (column + 0.5) * mmPerPx - 235;
-      const w = toImage[2][0] * x + toImage[2][1] * y + toImage[2][2];
-      if (w * centreW <= 0) continue;
-      const pixel = lensDistort(calibration, [
-        (toImage[0][0] * x + toImage[0][1] * y + toImage[0][2]) / w,
-        (toImage[1][0] * x + toImage[1][1] * y + toImage[1][2]) / w
-      ]);
-      if (!pixel) continue;
-      const [u, v] = pixel.map(Math.round);
-      if (u < 0 || v < 0 || u >= bitmap.width || v >= bitmap.height) continue;
-      const from = (v * bitmap.width + u) * 4;
-      const to = (row * FLAT_SIZE + column) * 4;
-      flat.data[to] = pixels[from];
-      flat.data[to + 1] = pixels[from + 1];
-      flat.data[to + 2] = pixels[from + 2];
-      flat.data[to + 3] = 255;
+    const y = 235 - row * mmPerPx;
+    const w = toImage[2][0] * x + toImage[2][1] * y + toImage[2][2];
+    if (w * centreW <= 0) return null;
+    return lensDistort(calibration, [
+      (toImage[0][0] * x + toImage[0][1] * y + toImage[0][2]) / w,
+      (toImage[1][0] * x + toImage[1][1] * y + toImage[1][2]) / w
+    ]);
+  };
+  const cells = Math.ceil(FLAT_SIZE / FLAT_GRID);
+  const grid = [];
+  for (let gy = 0; gy <= cells; gy += 1) {
+    for (let gx = 0; gx <= cells; gx += 1) grid.push(sourceAt(gx * FLAT_GRID, gy * FLAT_GRID));
+  }
+  const corner = (gx, gy) => grid[gy * (cells + 1) + gx];
+  /* Adds the colour between pixels at (u, v) to sum; false off the picture. */
+  const sum = [0, 0, 0];
+  const add = (u, v) => {
+    if (u < 0 || v < 0 || u > width - 1 || v > height - 1) return false;
+    const u0 = Math.min(Math.floor(u), width - 2), v0 = Math.min(Math.floor(v), height - 2);
+    const fu = u - u0, fv = v - v0;
+    const i00 = (v0 * width + u0) * 4, i10 = i00 + 4, i01 = i00 + width * 4, i11 = i01 + 4;
+    const w00 = (1 - fu) * (1 - fv), w10 = fu * (1 - fv), w01 = (1 - fu) * fv, w11 = fu * fv;
+    for (let c = 0; c < 3; c += 1) {
+      sum[c] += pixels[i00 + c] * w00 + pixels[i10 + c] * w10 + pixels[i01 + c] * w01 + pixels[i11 + c] * w11;
+    }
+    return true;
+  };
+  for (let gy = 0; gy < cells; gy += 1) {
+    for (let gx = 0; gx < cells; gx += 1) {
+      const a = corner(gx, gy), b = corner(gx + 1, gy), c = corner(gx, gy + 1), d = corner(gx + 1, gy + 1);
+      if (!a || !b || !c || !d) continue;
+      /* Camera pixels per output pixel across this cell, along each axis. */
+      const across = Math.max(Math.hypot(b[0] - a[0], b[1] - a[1]), Math.hypot(d[0] - c[0], d[1] - c[1])) / FLAT_GRID;
+      const down = Math.max(Math.hypot(c[0] - a[0], c[1] - a[1]), Math.hypot(d[0] - b[0], d[1] - b[1])) / FLAT_GRID;
+      const nx = Math.min(4, Math.max(1, Math.ceil(across)));
+      const ny = Math.min(4, Math.max(1, Math.ceil(down)));
+      for (let row = gy * FLAT_GRID; row < Math.min((gy + 1) * FLAT_GRID, FLAT_SIZE); row += 1) {
+        for (let column = gx * FLAT_GRID; column < Math.min((gx + 1) * FLAT_GRID, FLAT_SIZE); column += 1) {
+          sum[0] = sum[1] = sum[2] = 0;
+          let count = 0;
+          for (let sy = 0; sy < ny; sy += 1) {
+            const ty = (row - gy * FLAT_GRID + (sy + 0.5) / ny) / FLAT_GRID;
+            for (let sx = 0; sx < nx; sx += 1) {
+              const tx = (column - gx * FLAT_GRID + (sx + 0.5) / nx) / FLAT_GRID;
+              const top = 1 - ty;
+              const u = (a[0] * (1 - tx) + b[0] * tx) * top + (c[0] * (1 - tx) + d[0] * tx) * ty;
+              const v = (a[1] * (1 - tx) + b[1] * tx) * top + (c[1] * (1 - tx) + d[1] * tx) * ty;
+              if (add(u, v)) count += 1;
+            }
+          }
+          if (!count) continue;
+          const to = (row * FLAT_SIZE + column) * 4;
+          flat.data[to] = sum[0] / count;
+          flat.data[to + 1] = sum[1] / count;
+          flat.data[to + 2] = sum[2] / count;
+          flat.data[to + 3] = 255;
+        }
+      }
     }
   }
+  stretchContrast(flat.data);
   outputContext.putImageData(flat, 0, 0);
   return output.convertToBlob({ type: "image/png" });
+}
+
+/* Raises the contrast of a flattened picture in place: the darkest and
+   brightest 1 % of its visible pixels' brightness go to black and white, all
+   channels by the same factor so colours keep their hue, at most 2.5 times so
+   noise is not raised with it. Dim cameras give a flat, greyish board. */
+function stretchContrast(data) {
+  const counts = new Uint32Array(256);
+  let total = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    if (!data[i + 3]) continue;
+    counts[Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2])] += 1;
+    total += 1;
+  }
+  if (!total) return;
+  const level = share => {
+    let seen = 0;
+    for (let value = 0; value < 256; value += 1) {
+      seen += counts[value];
+      if (seen >= share * total) return value;
+    }
+    return 255;
+  };
+  const low = level(0.01), high = level(0.99);
+  if (high - low < 1) return;
+  const gain = Math.min(2.5, 255 / (high - low));
+  /* A capped stretch stays centred on the picture's middle grey. */
+  const from = (low + high) / 2 - 127.5 / gain;
+  for (let i = 0; i < data.length; i += 4) {
+    if (!data[i + 3]) continue;
+    for (let c = 0; c < 3; c += 1) data[i + c] = (data[i + c] - from) * gain;
+  }
 }
 
 /* The Live board's view: the drawn board, or one calibrated camera's
