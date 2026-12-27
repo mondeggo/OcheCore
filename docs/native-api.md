@@ -115,7 +115,11 @@ Discovery returns `devices` (preferred path, aliases, name, modes, optional erro
 and warnings. Each mode has pixel format, width, height, and integer FPS choices.
 UI choices aggregate modes across formats. Capture requests MJPG at the chosen
 size and FPS and reports a negotiated mismatch as a camera error.
-`cameras.<slot>.exposure` is `auto` or a manual exposure (2–10000, 100 µs units);
+`cameras.<slot>.exposure` is `auto` or a manual exposure (2–10000, 100 µs units).
+With `auto`, each time the camera starts OcheCore fixes the longest exposure
+that lasts whole mains light cycles within a frame (30 ms at 30 FPS on 50 Hz)
+and searches the gain for a picture as bright as the camera's own automatic
+exposure; a camera without manual exposure and gain controls keeps its own.
 `cameras.<slot>.hint` is `x,y` or empty. Discovery itself does not configure devices.
 
 Queries use a separate single-worker permit and five-second cache, never the

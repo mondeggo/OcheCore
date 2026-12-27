@@ -158,8 +158,9 @@ pub struct CameraConfig {
     pub height: u32,
     pub fps: u32,
     pub rotation: u16,
-    /// Manual exposure in units of 100 µs; `None` leaves auto exposure on.
-    /// Detection compares frames, so a fixed exposure avoids false changes.
+    /// Manual exposure in units of 100 µs; `None` lets OcheCore fix exposure and
+    /// gain when the camera starts. Detection compares frames, so a fixed
+    /// exposure avoids false changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure: Option<u32>,
     /// Pixel near the 20 segment, which orients the first calibration. Later

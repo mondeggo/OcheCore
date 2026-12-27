@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use oche_domain::{CameraState, CameraStatus};
 use oche_vision::mask::GrayImage;
 
+pub mod tune;
+
 /// What to open and how often to analyse it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CameraSpec {
@@ -23,7 +25,7 @@ pub struct CameraSpec {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// Manual exposure in 100 µs units; `None` keeps auto exposure.
+    /// Manual exposure in 100 µs units; `None` lets [`tune`] choose exposure and gain.
     pub exposure: Option<u32>,
     pub analysis_hz: u32,
 }
@@ -304,39 +306,101 @@ fn stream(spec: &CameraSpec, shared: &Shared, samples: &SyncSender<Sample>) -> R
     }
 
     // Exposure and white balance are best effort: not every camera has them.
-    let set = |id: CtrlId, apply: &dyn Fn(&mut Value<&linux_video::Control>)| {
+    let set = |id: CtrlId, apply: &dyn Fn(&mut Value<&linux_video::Control>)| -> bool {
         if let Ok(control) = device.control(id) {
             let mut value = Value::from(&control);
             if device.get_control(&mut value).is_ok() {
                 apply(&mut value);
-                let _ = device.set_control(&value);
+                return device.set_control(&value).is_ok();
             }
         }
+        false
     };
-    match spec.exposure {
-        Some(exposure) => {
-            set(CtrlId::ExposureAuto, &|v| {
-                if let Some(mode) = v.try_mut::<u32>() {
-                    *mode = 1; // manual
-                }
-            });
-            set(CtrlId::ExposureAbsolute, &|v| {
-                if let Some(time) = v.try_mut::<i32>() {
-                    *time = exposure as i32;
-                }
-            });
-        }
-        None => set(CtrlId::ExposureAuto, &|v| {
-            if let Some(mode) = v.try_mut::<u32>() {
-                *mode = 3; // aperture priority (auto)
+    let set_int = |id: CtrlId, to: i32| {
+        set(id, &|v| {
+            if let Some(value) = v.try_mut::<i32>() {
+                *value = to;
             }
-        }),
+        })
+    };
+    let set_menu = |id: CtrlId, to: u32| {
+        set(id, &|v| {
+            if let Some(value) = v.try_mut::<u32>() {
+                *value = to;
+            }
+        })
+    };
+    let range = |id: CtrlId| {
+        device
+            .control(id)
+            .ok()
+            .map(|c| (c.min() as i32, c.max() as i32))
+    };
+    // Without a configured exposure, OcheCore picks exposure and gain itself
+    // (see `tune`), unless the camera lacks the controls for it.
+    let limits = match (
+        spec.exposure,
+        range(CtrlId::ExposureAbsolute),
+        range(CtrlId::Gain),
+    ) {
+        (None, Some(exposure), Some(gain)) if gain.0 < gain.1 => {
+            let mains_hz = device
+                .control(CtrlId::PowerLineFrequency)
+                .ok()
+                .and_then(|control| {
+                    let mut value = Value::from(&control);
+                    device.get_control(&mut value).ok()?;
+                    value.try_ref::<u32>().copied()
+                })
+                .map_or(0, |mode| match mode {
+                    1 => 50,
+                    2 => 60,
+                    _ => 0,
+                });
+            Some(tune::Limits {
+                exposure,
+                gain,
+                fps: spec.fps,
+                mains_hz,
+            })
+        }
+        _ => None,
+    };
+    let manual = limits.is_some() || spec.exposure.is_some();
+    let mut tuned = manual && set_menu(CtrlId::ExposureAuto, 1);
+    if tuned {
+        // A fixed frame rate: the camera must not lengthen frames in the dark.
+        set(CtrlId::ExposureAutoPriority, &|v| {
+            if let Some(on) = v.try_mut::<bool>() {
+                *on = false;
+            }
+        });
+        if let Some(exposure) = spec.exposure {
+            set_int(CtrlId::ExposureAbsolute, exposure as i32);
+            tuned = false;
+        }
+    } else {
+        set_menu(CtrlId::ExposureAuto, 3); // aperture priority (the camera's own)
     }
+    let limits = limits.filter(|_| tuned);
+    let apply = |setting: tune::Setting| {
+        set_int(CtrlId::ExposureAbsolute, setting.exposure);
+        set_int(CtrlId::Gain, setting.gain);
+    };
     set(CtrlId::AutoWhiteBalance, &|v| {
         if let Some(on) = v.try_mut::<bool>() {
             *on = true;
         }
     });
+
+    let mut tuner = limits.map(tune::Tuner::new);
+    if let Some(tuner) = &tuner {
+        apply(tuner.trying());
+    }
+    // Frames still showing the previous setting after a change.
+    let mut settling = SETTLE_FRAMES;
+    // Since when the board has looked far brighter or darker than tuned.
+    let mut drifting: Option<f64> = None;
 
     let stream = device
         .stream::<In, Mmap>(ContentType::Video, 4)
@@ -354,21 +418,65 @@ fn stream(spec: &CameraSpec, shared: &Shared, samples: &SyncSender<Sample>) -> R
         let buffer = buffer.lock();
         let timestamp = buffer.timestamp::<Duration>().as_secs_f64();
         let jpeg: &[u8] = buffer.as_ref();
-        if let Some(fps) = pacer.frame(timestamp)
+        if let Ok(mut latest) = shared.latest_jpeg.lock() {
+            let latest = latest.get_or_insert_with(Vec::new);
+            latest.clear();
+            latest.extend_from_slice(jpeg);
+        }
+        let fps = pacer.frame(timestamp);
+        if settling > 0 {
+            settling -= 1;
+            continue;
+        }
+        if let Some(search) = &mut tuner {
+            // Nothing is analysed while the setting is searched: the camera is
+            // still starting, and the picture changes with every step.
+            let Some(seen) = GrayImage::decode_jpeg(jpeg)
+                .ok()
+                .and_then(|luma| tune::Brightness::of(luma.width, luma.height, &luma.data))
+            else {
+                continue;
+            };
+            match search.measured(seen) {
+                Some(kept) => {
+                    apply(kept);
+                    eprintln!(
+                        "Camera {}: exposure {:.1} ms, gain {}",
+                        spec.slot,
+                        f64::from(kept.exposure) / 10.0,
+                        kept.gain
+                    );
+                    tuner = None;
+                }
+                None => apply(search.trying()),
+            }
+            settling = SETTLE_FRAMES;
+            continue;
+        }
+        if let Some(fps) = fps
             && let Ok(mut status) = shared.status.lock()
         {
             status.state = CameraState::Streaming;
             status.fps = fps;
             status.error = None;
         }
-        if let Ok(mut latest) = shared.latest_jpeg.lock() {
-            let latest = latest.get_or_insert_with(Vec::new);
-            latest.clear();
-            latest.extend_from_slice(jpeg);
-        }
         if pacer.due(timestamp) {
             // A corrupt frame is skipped; the next one is due soon.
             if let Ok(luma) = GrayImage::decode_jpeg(jpeg) {
+                if let Some(limits) = limits {
+                    // A light switched on or off: search the setting again.
+                    let far = tune::Brightness::of(luma.width, luma.height, &luma.data)
+                        .is_some_and(|seen| tune::drifted(seen.mean));
+                    drifting = far.then(|| drifting.unwrap_or(timestamp));
+                    if drifting.is_some_and(|since| timestamp - since >= tune::DRIFT_SECONDS) {
+                        let search = tune::Tuner::new(limits);
+                        apply(search.trying());
+                        tuner = Some(search);
+                        drifting = None;
+                        settling = SETTLE_FRAMES;
+                        continue;
+                    }
+                }
                 match samples.try_send(Sample {
                     slot: spec.slot,
                     timestamp,
@@ -382,6 +490,11 @@ fn stream(spec: &CameraSpec, shared: &Shared, samples: &SyncSender<Sample>) -> R
     }
     Ok(())
 }
+
+/// Frames skipped after a change of exposure or gain, which a camera applies
+/// one or two frames late.
+#[cfg(target_os = "linux")]
+const SETTLE_FRAMES: u32 = 4;
 
 #[cfg(test)]
 mod tests {

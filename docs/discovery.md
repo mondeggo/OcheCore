@@ -509,3 +509,22 @@ M0 exits when the hardware report, baseline measurements, compatibility matrix,
 dependency decision, and replay corpus are reproducible. M1's native foundation
 is implemented independently; its compatibility exit still requires an unchanged
 target client to receive a synthetic visit, observe takeout, and reconnect correctly.
+
+Camera noise and exposure (2026-12-27). On the installed board, with the room
+dim and the light ring on, the cameras' own aperture-priority exposure gave a
+middle-of-picture brightness of 110 with a temporal noise of 2.4 grey levels
+(standard deviation over four snapshots). Manual settings on all three cameras:
+
+| Exposure | Gain 0 | Gain 32 | Gain 64 |
+|---|---|---|---|
+| 10 ms | 34 / 1.0 | 59 / 1.7 | 83 / 2.3 |
+| 20 ms | 55 / 1.4 | 90 / 2.0 | 125 / 2.4 |
+| 30 ms | 67 / 1.3 | 108 / 1.8 | 146 / 2.2 |
+
+(brightness / noise, mean of the three cameras). Brightness grows with gain by
+about (1 + gain / 51); noise grows with it, so the longest exposure needs the
+least gain: 30 ms and gain 32 reach the camera's brightness with a quarter less
+noise, a third more signal per grey level of noise. OcheCore now fixes such a
+setting itself when a camera starts (`oche-capture::tune`), which also stops the
+picture changing when someone walks by. The Autodarts client exposes exposure,
+gain, brightness and contrast as settings but shows no automatic search.

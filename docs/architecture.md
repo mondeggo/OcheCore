@@ -208,7 +208,11 @@ and compatibility claims; it does not gate the native control foundation.
   closes and reopens them. Capture threads dequeue every frame but decode only
   frames due for analysis, directly to luminance (9.5 ms per 1280x720 frame on
   a Pi 4 core against 21.5 ms for RGB plus conversion, measured 2026-10-30), and
-  hand them over through a bounded queue that drops when full. Detection speed
+  hand them over through a bounded queue that drops when full. Without a
+  configured exposure, a capture thread first fixes exposure and gain
+  (`oche-capture::tune`, about 1 s) and reports the camera streaming only then;
+  it tunes again when the board stays far brighter or darker for 3 s, as when a
+  light is switched. Detection speed
   presets map to 3/5/10/15/30 analyses per second per camera; the default 10 is
   about a third of one Pi 4 core for three cameras. The engine lock is never
   held during capture, decoding, or calibration. `oche-replay darts` replays
