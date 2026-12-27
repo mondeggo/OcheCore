@@ -414,7 +414,13 @@ can move too few pixels to count as motion, so the scene settles while it still
 swings there. When the views disagree, the detector now restores the previous
 scene and judges the dart once more after the still time on fresh frames; only
 then is it reported uncertain. That adds the still time (0.3 s at very_high) to
-uncertain darts only.
+uncertain darts only. In 0.1.25, a review found two ways it could go wrong:
+anything moving before the second look (the next dart, a hand at the takeout)
+dropped the first look, so the next settle could merge two darts or turn a dart
+into a takeout. The first look is now kept and reported as it was as soon as
+anything moves before the second; and the 0.1.23 majority rule had also been
+deciding whether a visit's first dart was "nothing landed", so a dart plain in
+one camera only could be dropped: that decision is back to any camera.
 
 Scoring delay (2026-11-06). OcheCore 0.1.6 on the installed board, speed
 `very_high` (30 Hz), waited 1.0 s of stillness at every speed. Polling the

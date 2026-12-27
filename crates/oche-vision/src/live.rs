@@ -321,6 +321,9 @@ pub struct Detector {
     rejudge_at: Option<f64>,
     /// The settled scene's dart was judged once already and the views disagreed.
     retried: bool,
+    /// The first look at that dart, reported as it was if something moves
+    /// before the second look (see [`Self::push`]).
+    pending: Option<Pending>,
 }
 
 /// Why the detector has no empty board to compare with.
@@ -438,6 +441,7 @@ impl Detector {
             waiting: None,
             rejudge_at: None,
             retried: false,
+            pending: None,
         }
     }
 
@@ -495,6 +499,8 @@ impl Detector {
 
     /// Take the next still scene as the empty board.
     pub fn reset_empty(&mut self) {
+        self.retried = false;
+        self.pending = None;
         self.reference = None;
         self.empty = None;
         self.scene_empty = false;
@@ -569,7 +575,24 @@ impl Detector {
             let camera = self.cameras.iter_mut().find(|c| c.slot == slot)?;
             camera.still_since = None;
             camera.recent.clear();
-            return None;
+            // Something moved while a dart waited for its second look, maybe the
+            // next dart or a hand: the first look is reported as it was, and the
+            // scene it saw becomes the reference, so no dart is lost or merged.
+            return self.pending.take().map(|first| {
+                self.retried = false;
+                self.reference = Some(first.reference);
+                self.scene_empty = false;
+                for (total, change) in self.visit_pixels.iter_mut().zip(&first.changes) {
+                    *total += change.changed_pixels;
+                }
+                Event::Arrival {
+                    timestamp: first.timestamp,
+                    changes: first.changes,
+                    impact: first.impact,
+                    tips: first.tips,
+                    tip_micros: first.tip_micros,
+                }
+            });
         }
         // Without an empty board, a still scene is judged again from time to
         // time: what first read as darts or darkness may have been the
@@ -702,20 +725,6 @@ impl Detector {
         let arrivals = changes.iter().filter(|c| c.arrival_score > 0.0).count();
         if arrivals * 2 > changes.len() {
             let impact = fuse_changes(&mut changes, &settings);
-            // Views that disagree are looked at once more on fresh frames: a
-            // dart a camera sees small moves too few pixels to count as motion,
-            // so the scene can settle while it still swings in that view.
-            if impact.is_err() && !self.retried {
-                self.retried = true;
-                self.reference = Some(before);
-                self.settled = false;
-                for camera in &mut self.cameras {
-                    camera.still_since = None;
-                    camera.recent.clear();
-                }
-                return None;
-            }
-            self.retried = false;
             // The scoring cells still look empty: either nothing landed (the
             // empty board only looks different, as when exposure settles after
             // the cameras open) or the visit's first dart missed the board,
@@ -726,7 +735,15 @@ impl Detector {
                     .as_ref()
                     .is_ok_and(|impact| impact.point.radius() > board.double_outer)
             });
-            if self.scene_empty && occupied == Some(false) && !off_board {
+            // Any camera seeing something on the board keeps a first dart, which
+            // may be plain in one view only (unlike the empty-board decisions,
+            // where most cameras decide).
+            let seen_by_any = occupancy
+                .as_ref()
+                .map(|o| o.iter().any(|(_, area)| *area > limit));
+            if self.scene_empty && seen_by_any == Some(false) && !off_board {
+                self.retried = false;
+                self.pending = None;
                 self.empty = Some(reference);
                 return Some(Event::Dismissed {
                     timestamp,
@@ -738,6 +755,29 @@ impl Detector {
             let tips = fuse_tips(&changes, &impact, &settings);
             let tip_micros = changes.iter().map(|c| c.tip_micros).sum::<u64>()
                 + started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            // Views that disagree are looked at once more on fresh frames: a
+            // dart a camera sees small moves too few pixels to count as motion,
+            // so the scene can settle while it still swings in that view.
+            if impact.is_err() && !self.retried {
+                self.retried = true;
+                self.pending = Some(Pending {
+                    reference,
+                    timestamp,
+                    changes,
+                    impact,
+                    tips,
+                    tip_micros,
+                });
+                self.reference = Some(before);
+                self.settled = false;
+                for camera in &mut self.cameras {
+                    camera.still_since = None;
+                    camera.recent.clear();
+                }
+                return None;
+            }
+            self.retried = false;
+            self.pending = None;
             self.scene_empty = false;
             for (total, change) in self.visit_pixels.iter_mut().zip(&changes) {
                 *total += change.changed_pixels;
@@ -787,6 +827,17 @@ impl Detector {
             occupancy,
         })
     }
+}
+
+/// A dart's first look, kept while it waits for its second.
+struct Pending {
+    /// The scene the first look saw, with the dart.
+    reference: Vec<GrayImage>,
+    timestamp: f64,
+    changes: Vec<CameraChange>,
+    impact: Result<Impact, Abstention>,
+    tips: Result<Impact, Abstention>,
+    tip_micros: u64,
 }
 
 /// A rectangle of a frame: where something changed, widened by `reach`.
@@ -1955,17 +2006,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn views_that_disagree_are_judged_again_on_fresh_frames() {
-        use crate::occupancy::tests::{Scaled, board_frame};
-        let empty = board_frame(&BoardDimensions::wdf(), 1.0);
-        let draw = |from: (f64, f64), to: (f64, f64)| {
-            let mut image = empty.clone();
+    /// A line from one pixel to another, `half` px thick either side.
+    type Stroke = ((f64, f64), (f64, f64), i64);
+
+    /// A board frame with dart-like lines drawn on it.
+    fn darts_on_board(lines: &[Stroke]) -> GrayImage {
+        use crate::occupancy::tests::board_frame;
+        let mut image = board_frame(&BoardDimensions::wdf(), 1.0);
+        for &(from, to, half) in lines {
             for step in 0..=400 {
                 let t = f64::from(step) / 400.0;
                 let (x, y) = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
+                for dx in -half..=half {
+                    for dy in -half..=half {
                         let (px, py) = (
                             (x.round() as i64 + dx) as usize,
                             (y.round() as i64 + dy) as usize,
@@ -1974,36 +2027,112 @@ mod tests {
                     }
                 }
             }
-            image
-        };
-        // A dart with its tip at (40, 40) mm, seen by three cameras; camera 3
-        // first sees it somewhere else, as a swinging dart blurs, then right.
-        let tip = (120.0, 80.0);
-        let views = [
-            draw(tip, (150.0, 60.0)),
-            draw(tip, (90.0, 45.0)),
-            draw(tip, (125.0, 40.0)),
-        ];
-        let swinging = draw((60.0, 120.0), (80.0, 150.0));
-        let mut detector = Detector::new(
+        }
+        image
+    }
+
+    fn three_board_cameras() -> Detector {
+        use crate::occupancy::tests::Scaled;
+        Detector::new(
             (1..=3)
                 .map(|slot| (slot, Some(Box::new(Scaled) as Box<dyn LineMapper>)))
                 .collect(),
             Settings::default(),
-        );
+        )
+        .check_occupancy(BoardDimensions::wdf())
+    }
+
+    fn feed_three(
+        detector: &mut Detector,
+        t: &mut f64,
+        frames: [&GrayImage; 3],
+        seconds: f64,
+    ) -> Vec<Event> {
         let mut events = Vec::new();
-        let mut t = 0.0;
-        let mut feed_all = |frames: [&GrayImage; 3], seconds: f64, events: &mut Vec<Event>| {
-            for _ in 0..(seconds * 10.0) as usize {
-                for (slot, frame) in (1..=3).zip(frames) {
-                    events.extend(detector.push(slot, t, frame.clone()));
-                }
-                t += 0.1;
+        for _ in 0..(seconds * 10.0) as usize {
+            for (slot, frame) in (1..=3).zip(frames) {
+                events.extend(detector.push(slot, *t, frame.clone()));
             }
-        };
-        feed_all([&empty, &empty, &empty], 2.0, &mut events);
-        feed_all([&views[0], &views[1], &swinging], 1.5, &mut events);
-        feed_all([&views[0], &views[1], &views[2]], 1.5, &mut events);
+            *t += 0.1;
+        }
+        events
+    }
+
+    #[test]
+    fn views_that_disagree_are_judged_again_before_being_reported() {
+        let empty = darts_on_board(&[]);
+        let tip = (120.0, 80.0);
+        // Camera 3 sees the dart somewhere else: the views disagree.
+        let views = [
+            darts_on_board(&[(tip, (150.0, 60.0), 1)]),
+            darts_on_board(&[(tip, (90.0, 45.0), 1)]),
+            darts_on_board(&[((60.0, 120.0), (80.0, 150.0), 1)]),
+        ];
+        let mut detector = three_board_cameras();
+        let mut t = 0.0;
+        feed_three(&mut detector, &mut t, [&empty, &empty, &empty], 2.0);
+        // The first look (after 1 s still) is not reported...
+        let early = feed_three(
+            &mut detector,
+            &mut t,
+            [&views[0], &views[1], &views[2]],
+            1.5,
+        );
+        assert!(
+            !early
+                .iter()
+                .any(|event| matches!(event, Event::Arrival { .. }))
+        );
+        // ...the second, on fresh frames a still time later, is, once.
+        let late = feed_three(
+            &mut detector,
+            &mut t,
+            [&views[0], &views[1], &views[2]],
+            2.0,
+        );
+        let arrivals = late
+            .iter()
+            .filter(|event| matches!(event, Event::Arrival { impact: Err(_), .. }))
+            .count();
+        assert_eq!(arrivals, 1);
+    }
+
+    #[test]
+    fn a_dart_landing_during_a_second_look_is_not_merged_with_the_first() {
+        let empty = darts_on_board(&[]);
+        let tip = (120.0, 80.0);
+        // The first dart: camera 3 sees it somewhere else, so the views disagree.
+        let first = [
+            darts_on_board(&[(tip, (150.0, 60.0), 1)]),
+            darts_on_board(&[(tip, (90.0, 45.0), 1)]),
+            darts_on_board(&[((60.0, 120.0), (80.0, 150.0), 1)]),
+        ];
+        // Before the second look, the next dart lands at (70, 130) px.
+        let next_tip = (70.0, 130.0);
+        let second = [
+            darts_on_board(&[(tip, (150.0, 60.0), 1), (next_tip, (40.0, 120.0), 1)]),
+            darts_on_board(&[(tip, (90.0, 45.0), 1), (next_tip, (60.0, 165.0), 1)]),
+            darts_on_board(&[
+                ((60.0, 120.0), (80.0, 150.0), 1),
+                (next_tip, (95.0, 150.0), 1),
+            ]),
+        ];
+        let mut detector = three_board_cameras();
+        let mut t = 0.0;
+        let mut events = feed_three(&mut detector, &mut t, [&empty, &empty, &empty], 2.0);
+        // Settled (1 s) but not yet looked at again (another 1 s) when it lands.
+        events.extend(feed_three(
+            &mut detector,
+            &mut t,
+            [&first[0], &first[1], &first[2]],
+            1.5,
+        ));
+        events.extend(feed_three(
+            &mut detector,
+            &mut t,
+            [&second[0], &second[1], &second[2]],
+            3.0,
+        ));
         let arrivals: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
@@ -2011,11 +2140,53 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let [impact] = arrivals.as_slice() else {
-            panic!("expected one arrival, got {}", arrivals.len());
-        };
-        let point = impact.as_ref().expect("the second look agrees").point;
-        assert!((point.x - 40.0).hypot(point.y - 40.0) < 4.0, "{point:?}");
+        assert_eq!(arrivals.len(), 2, "each dart once");
+        assert!(arrivals[0].is_err(), "the first look, reported as it was");
+        let point = arrivals[1]
+            .as_ref()
+            .expect("the next dart on its own")
+            .point;
+        assert!((point.x - -60.0).hypot(point.y - -60.0) < 5.0, "{point:?}");
+    }
+
+    #[test]
+    fn a_first_dart_one_camera_sees_on_the_board_is_kept() {
+        let empty = darts_on_board(&[]);
+        let tip = (120.0, 80.0);
+        // Camera 1 sees a solid dart; cameras 2 and 3 a thin one, too thin for
+        // the empty-board check but enough for their lines.
+        let views = [
+            darts_on_board(&[(tip, (150.0, 60.0), 1)]),
+            darts_on_board(&[
+                (tip, (90.0, 45.0), 0),
+                ((tip.0 + 1.0, tip.1), (91.0, 45.0), 0),
+            ]),
+            darts_on_board(&[
+                (tip, (125.0, 40.0), 0),
+                ((tip.0 + 1.0, tip.1), (126.0, 40.0), 0),
+            ]),
+        ];
+        let mut detector = three_board_cameras();
+        let mut t = 0.0;
+        let mut events = feed_three(&mut detector, &mut t, [&empty, &empty, &empty], 2.0);
+        events.extend(feed_three(
+            &mut detector,
+            &mut t,
+            [&views[0], &views[1], &views[2]],
+            3.0,
+        ));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Arrival { .. })),
+            "{} events, none an arrival",
+            events.len()
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Dismissed { .. }))
+        );
     }
 
     #[test]
